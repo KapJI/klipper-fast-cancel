@@ -196,8 +196,9 @@ or use a separate error macro like the one above.
 #turn_off_heaters: True
 #   Turn off all heaters as soon as a cancel is requested in a guarded
 #   section, without waiting for the current step to finish, and again just
-#   before cancel_gcode runs. Also turn them off again if that macro resets
-#   or replaces the print file, or fails before it has loaded another print.
+#   before cancel_gcode runs. Also turn them off again if the print file is
+#   reset or replaced before that macro has finished, or if the macro fails
+#   before it has loaded another print.
 #cancel_gcode: CANCEL_PRINT
 #   G-code template run to cancel the print. It must end up calling
 #   Klipper's own CANCEL_PRINT (CANCEL_PRINT_BASE in a macro that renames
@@ -236,6 +237,10 @@ Macros can read `printer.cancel_guard`:
   in the console still waits for the start macro to finish.
 - **Only prints from the virtual SD card are guarded.** Running `START_PRINT`
   by hand from the console is not guarded.
+- **Repeated Cancel clicks count once.** Until your cancel macro has finished,
+  another Cancel is ignored. If that macro starts another print, a Cancel
+  reaches the new print only once it is loaded. If it starts anyway, press
+  Cancel again.
 - **Pause is not sped up.** A pause waits for the start macro to finish. If
   you also cancel, your `PAUSE` macro can still run after the print is
   cancelled. Make sure that it only moves a homed printer and doesn't turn on a

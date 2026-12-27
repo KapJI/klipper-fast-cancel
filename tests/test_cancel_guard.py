@@ -325,8 +325,8 @@ def run_fallback(printer):
     printer.reactor.run_callbacks()
 
 
-def request_cancel(printer):
-    printer.webhooks._endpoints[ENDPOINT]("web_request")
+def request_cancel(printer, web_request="web_request"):
+    printer.webhooks._endpoints[ENDPOINT](web_request)
 
 
 def reset_file(printer, next_file=None):
@@ -621,7 +621,7 @@ class CheckpointTest(unittest.TestCase):
                     reset_file(printer)
                     request_cancel(printer)
                     reset_file(printer, next_file=object())
-                    request_cancel(printer)
+                    request_cancel(printer, "for the new print")
                     if fails:
                         raise GCodeError("Must home axis first")
                 printer.gcode.on_script = macro
@@ -630,9 +630,10 @@ class CheckpointTest(unittest.TestCase):
                 printer.vsd.file_position += 30
                 with self.assertLogs(level="INFO"):
                     run_fallback(printer)
-                # Klipper's handler runs CANCEL_PRINT again after this macro
+                # Klipper's handler runs CANCEL_PRINT again after this macro.
+                # Checked here because the fallback logs errors in the macro.
                 self.assertEqual(printer.webhooks.original_calls,
-                                 ["web_request"])
+                                 ["for the new print"])
 
     def test_guarded_command_in_the_cancel_macro_does_not_cancel_again(self):
         # A passed-on cancel can run between a failed line and its error
