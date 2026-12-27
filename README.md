@@ -144,12 +144,17 @@ it can run in the middle of it, so make sure that it:
 - **Doesn't call `SDCARD_RESET_FILE`.** Klipper refuses that command while a
   line of the print file is running. `CANCEL_PRINT_BASE` already closes the
   file.
+- **Doesn't wait for something to heat up**, also not in a macro that it calls.
+  The heaters have just been turned off, so the wait may never end. Pressing
+  Cancel again can't stop it, even if it is a `CANCEL_GUARD_` command. If you
+  get stuck there, use the emergency stop.
 
 If `CANCEL_PRINT` fails after a cancel in a guarded section, the print still
 stops and the console shows the error, but the rest of the macro doesn't run.
 The print may be marked as failed instead of cancelled. The heaters are turned
-off again, unless you set `turn_off_heaters: False`. Klipper may then run your
-`on_error_gcode`, so make sure that it doesn't turn one on.
+off again, unless you set `turn_off_heaters: False` or the macro has already
+loaded another print. Klipper may then run your `on_error_gcode`, so make sure
+that it doesn't turn one on.
 
 ### What happens when you cancel
 
@@ -191,7 +196,8 @@ or use a separate error macro like the one above.
 #turn_off_heaters: True
 #   Turn off all heaters as soon as a cancel is requested in a guarded
 #   section, without waiting for the current step to finish, again just
-#   before cancel_gcode runs, and after it if it fails.
+#   before cancel_gcode runs, and after it if it fails, unless it has
+#   loaded another print.
 #cancel_gcode: CANCEL_PRINT
 #   G-code template run to cancel the print. It must end up calling
 #   Klipper's own CANCEL_PRINT (CANCEL_PRINT_BASE in a macro that renames
@@ -219,7 +225,7 @@ Macros can read `printer.cancel_guard`:
 | Field | Meaning |
 |---|---|
 | `active` | `True` while a guarded section is running in the current print |
-| `cancel_requested` | `True` from when a cancel arrives in a guarded section until your cancel macro has finished |
+| `cancel_requested` | `True` from when a cancel arrives in a guarded section until your cancel macro has finished, or until it resets or replaces the print file |
 
 ## Limitations
 
@@ -288,10 +294,12 @@ be marked cancelled. Your `CANCEL_PRINT` macro runs too, so it may park the
 toolhead if the printer is homed.
 
 If that doesn't happen, the guard isn't working. The macro turns the bed off
-after five minutes; to turn it off sooner, use the emergency stop.
+at the end of the dwell, but only if no cancel stops it. To turn the bed off
+sooner, use the emergency stop.
 
-In every case, check that the bed target is 0 before you leave the printer, and
-remove the test macro.
+In every case, check that the bed target is 0 before you leave the printer.
+With `turn_off_heaters: False`, a cancel can leave it at 40: run `M140 S0`
+yourself. Then remove the test macro.
 
 ## Uninstall
 

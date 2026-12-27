@@ -93,8 +93,10 @@ class CancelGuard:
 
     # Cancel requests from Moonraker (Fluidd, Mainsail, KlipperScreen, ...)
     def _handle_cancel_request(self, web_request):
-        if self.cancel_requested or self.in_cancel_gcode:
-            # Already being handled; CANCEL_PRINT must not run twice
+        if self.cancel_requested or (self.in_cancel_gcode
+                                     and self.v_sd.current_file is None):
+            # Already being handled; CANCEL_PRINT must not run twice. If the
+            # cancel macro has started another print, the click is for that.
             return
         if not self._section_active():
             return self.orig_cancel(web_request)

@@ -329,6 +329,13 @@ def request_cancel(printer):
     printer.webhooks._endpoints[ENDPOINT]("web_request")
 
 
+def reset_file(printer, next_file=None):
+    # Klipper closes the old file and sends reset_file before it loads another
+    printer.vsd.current_file = None
+    printer.send_event("virtual_sdcard:reset_file")
+    printer.vsd.current_file = next_file
+
+
 class StartupTest(unittest.TestCase):
     def test_wraps_klippers_cancel_endpoint(self):
         printer, guard = make_guard()
@@ -536,10 +543,6 @@ class CancelRoutingTest(unittest.TestCase):
         self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
 
     def test_pending_cancel_does_not_reach_the_next_print(self):
-        # Klipper sends reset_file before it loads another file
-        def load_next_file(printer):
-            printer.send_event("virtual_sdcard:reset_file")
-            printer.vsd.current_file = object()
         for when in ("before the fallback", "while the fallback waits"):
             with self.subTest(when):
                 printer, guard = make_guard()
@@ -550,12 +553,12 @@ class CancelRoutingTest(unittest.TestCase):
                 heater.target = 250.0         # left over from the old print
                 printer.vsd.file_position += 30
                 if when == "before the fallback":
-                    load_next_file(printer)
+                    reset_file(printer, next_file=object())
                     self.assertEqual(printer.reactor.timers, [])
                     printer.gcode.run("CANCEL_GUARD_BEGIN")
                 else:
                     printer.gcode.mutex.rest_of_line = (
-                        lambda printer=printer: load_next_file(printer))
+                        lambda printer=printer: reset_file(printer, object()))
                 run_fallback(printer)
                 self.assertEqual(printer.gcode.scripts, [])
                 self.assertEqual(heater.target, 0.0)
@@ -600,7 +603,7 @@ class CheckpointTest(unittest.TestCase):
         def macro(script):
             self.assertTrue(guard.get_status(0.0)["cancel_requested"])
             request_cancel(printer)
-            printer.send_event("virtual_sdcard:reset_file")
+            reset_file(printer)
             request_cancel(printer)
         printer.gcode.on_script = macro
         with self.assertRaises(GCodeError):
@@ -608,6 +611,28 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(printer.webhooks.original_calls, [])
         request_cancel(printer)               # a later cancel works again
         self.assertEqual(printer.webhooks.original_calls, ["web_request"])
+
+    def test_click_on_a_print_that_the_cancel_macro_started_is_kept(self):
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                printer, guard = make_guard()
+
+                def macro(script, printer=printer, fails=fails):
+                    printer.vsd.do_cancel()
+                    request_cancel(printer)   # no file yet: a repeated click
+                    reset_file(printer, next_file=object())
+                    request_cancel(printer)
+                    if fails:
+                        raise GCodeError("Must home axis first")
+                printer.gcode.on_script = macro
+                printer.gcode.run("CANCEL_GUARD_BEGIN")
+                request_cancel(printer)
+                printer.vsd.file_position += 30
+                with self.assertLogs(level="INFO"):
+                    run_fallback(printer)
+                # Klipper's handler runs CANCEL_PRINT again after this macro
+                self.assertEqual(printer.webhooks.original_calls,
+                                 ["web_request"])
 
     def test_guarded_command_in_the_cancel_macro_does_not_cancel_again(self):
         # A passed-on cancel can run between a failed line and its error
