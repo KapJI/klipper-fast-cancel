@@ -147,7 +147,9 @@ it can run in the middle of it, so make sure that it:
 
 If `CANCEL_PRINT` fails after a cancel in a guarded section, the print still
 stops and the console shows the error, but the rest of the macro doesn't run.
-The print may be marked as failed instead of cancelled.
+The print may be marked as failed instead of cancelled. The heaters are turned
+off again, unless you set `turn_off_heaters: False`. Klipper may then run your
+`on_error_gcode`, so make sure that it doesn't turn one on.
 
 ### What happens when you cancel
 
@@ -188,8 +190,8 @@ or use a separate error macro like the one above.
 [cancel_guard]
 #turn_off_heaters: True
 #   Turn off all heaters as soon as a cancel is requested in a guarded
-#   section, without waiting for the current step to finish, and again just
-#   before cancel_gcode runs.
+#   section, without waiting for the current step to finish, again just
+#   before cancel_gcode runs, and after it if it fails.
 #cancel_gcode: CANCEL_PRINT
 #   G-code template run to cancel the print. It must end up calling
 #   Klipper's own CANCEL_PRINT (CANCEL_PRINT_BASE in a macro that renames
@@ -233,9 +235,12 @@ Macros can read `printer.cancel_guard`:
   cancelled. Make sure that it only moves a homed printer and doesn't turn on a
   heater. cancel-guard then clears the pause.
 - **A pause that comes just after the cancel can stay.** This can happen with a
-  filament runout sensor, which waits before it pauses. Klipper then stays
-  paused and ignores Pause and filament runout in the next print. If your
-  printer shows as paused after a cancel, run `CLEAR_PAUSE` first.
+  filament runout sensor, which waits before it pauses. The next print then
+  ignores Pause and filament runout. The last print can still show as
+  cancelled, so if you paused or ran out of filament around a cancel, run
+  `CLEAR_PAUSE` before the next print. It does no harm if nothing is paused. If
+  a print answers Pause with `Print already paused`, run `CLEAR_PAUSE`, then
+  press Pause again.
 - **A section ends with the print file line that opened it.** If `START_PRINT`
   ends without `CANCEL_GUARD_END`, a cancel still pending then stops the print
   at the next guarded command. Without one, it is passed to Klipper's normal
@@ -283,9 +288,10 @@ be marked cancelled. Your `CANCEL_PRINT` macro runs too, so it may park the
 toolhead if the printer is homed.
 
 If that doesn't happen, the guard isn't working. The macro turns the bed off
-after five minutes; to turn it off sooner, use the emergency stop. Either way,
-check that the bed target is 0 before you leave the printer, and remove the
-test macro.
+after five minutes; to turn it off sooner, use the emergency stop.
+
+In every case, check that the bed target is 0 before you leave the printer, and
+remove the test macro.
 
 ## Uninstall
 

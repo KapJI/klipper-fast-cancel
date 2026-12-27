@@ -467,7 +467,7 @@ class CancelRoutingTest(unittest.TestCase):
                  {"turn_off_heaters": False}, 1, 150.0),
                 ("the print is paused", pause, {}, 1, 0.0),
                 ("after CANCEL_PRINT_BASE", FakeVirtualSD.do_cancel, {}, 1,
-                 150.0),
+                 0.0),
                 ("after starting another file", load_another, {}, 0, 150.0)):
             with self.subTest(when):
                 printer, guard = make_guard(**config)
@@ -560,6 +560,18 @@ class CancelRoutingTest(unittest.TestCase):
                 self.assertEqual(printer.gcode.scripts, [])
                 self.assertEqual(heater.target, 0.0)
 
+    def test_next_print_leaves_other_heater_targets_alone(self):
+        for cancel, turn_off in ((False, True), (True, False)):
+            with self.subTest(cancel=cancel, turn_off_heaters=turn_off):
+                printer, guard = make_guard(turn_off_heaters=turn_off)
+                bed = printer.heaters.heaters["bed"] = FakeSensor(
+                    lambda t: 60.0, target=60.0)
+                printer.gcode.run("CANCEL_GUARD_BEGIN")
+                if cancel:
+                    request_cancel(printer)
+                printer.send_event("virtual_sdcard:reset_file")
+                self.assertEqual(bed.target, 60.0)
+
     def test_repeated_cancel_clicks_are_handled_once(self):
         printer, guard = make_guard()
         printer.gcode.run("CANCEL_GUARD_BEGIN")
@@ -584,7 +596,13 @@ class CheckpointTest(unittest.TestCase):
         printer, guard = make_guard()
         printer.gcode.run("CANCEL_GUARD_BEGIN")
         request_cancel(printer)
-        printer.gcode.on_script = lambda script: request_cancel(printer)
+
+        def macro(script):
+            self.assertTrue(guard.get_status(0.0)["cancel_requested"])
+            request_cancel(printer)
+            printer.send_event("virtual_sdcard:reset_file")
+            request_cancel(printer)
+        printer.gcode.on_script = macro
         with self.assertRaises(GCodeError):
             printer.gcode.run("CANCEL_GUARD_CHECK")
         self.assertEqual(printer.webhooks.original_calls, [])
@@ -616,15 +634,29 @@ class CheckpointTest(unittest.TestCase):
 
     def test_failing_cancel_gcode_still_aborts_the_macro(self):
         printer, guard = make_guard()
+        heater = printer.heaters.heaters["extruder"] = FakeSensor(
+            lambda t: 25.0)
         printer.gcode.run("CANCEL_GUARD_BEGIN")
         request_cancel(printer)
 
         def fail(script):
+            heater.target = 150.0
             raise GCodeError("Must home axis first")
         printer.gcode.on_script = fail
         with self.assertRaisesRegex(GCodeError, "Must home axis first"):
             printer.gcode.run("CANCEL_GUARD_CHECK")
         self.assertFalse(guard.cancel_requested)
+        self.assertEqual(heater.target, 0.0)
+
+    def test_check_from_the_console_leaves_the_cancel_to_the_fallback(self):
+        printer, guard = make_guard()
+        printer.gcode.run("CANCEL_GUARD_BEGIN")
+        request_cancel(printer)
+        printer.vsd.cmd_from_sd = False       # the print file line has ended
+        printer.gcode.run("CANCEL_GUARD_CHECK")
+        self.assertEqual(printer.gcode.scripts, [])
+        run_fallback(printer)
+        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
 
     def test_check_without_a_request_continues(self):
         printer, guard = make_guard()

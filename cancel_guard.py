@@ -93,7 +93,7 @@ class CancelGuard:
 
     # Cancel requests from Moonraker (Fluidd, Mainsail, KlipperScreen, ...)
     def _handle_cancel_request(self, web_request):
-        if self.cancel_requested:
+        if self.cancel_requested or self.in_cancel_gcode:
             # Already being handled; CANCEL_PRINT must not run twice
             return
         if not self._section_active():
@@ -141,18 +141,23 @@ class CancelGuard:
             # The macro failed before CANCEL_PRINT_BASE: stop the file as that
             # does, also if it is paused, but never another one
             if self.v_sd.current_file is this_file:
-                if self.turn_off_heaters:
-                    self.heaters.turn_off_all_heaters()
                 self.v_sd.do_cancel()
             raise
 
     def _run_cancel(self, render, ended_file=None):
+        this_file = self.v_sd.current_file
         try:
             if self.turn_off_heaters:
                 # The macro may have set new targets since the cancel arrived
                 self.heaters.turn_off_all_heaters()
             self.in_cancel_gcode = True
             self.gcode.run_script_from_command(render())
+        except Exception:
+            # The macro may have turned one on before it failed
+            if (self.turn_off_heaters
+                    and self.v_sd.current_file in (None, this_file)):
+                self.heaters.turn_off_all_heaters()
+            raise
         finally:
             self.cancel_requested = self.in_cancel_gcode = False
             self.reactor.register_callback(
