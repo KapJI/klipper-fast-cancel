@@ -463,18 +463,18 @@ class CancelRoutingTest(unittest.TestCase):
     def test_failing_cancel_macro_still_stops_its_print(self):
         # For example CANCEL_PRINT parks the toolhead before homing. An error
         # that escapes a reactor callback would shut Klipper down.
-        def load_another(vsd):
-            vsd.current_file = object()
+        def load_another(printer):
+            reset_file(printer, next_file=object())
 
-        def pause(vsd):                       # ran while the cancel waited
-            vsd.active = False
+        def pause(printer):                   # ran while the cancel waited
+            printer.vsd.active = False
         for when, macro, config, stopped, target in (
-                ("before CANCEL_PRINT_BASE", lambda vsd: None, {}, 1, 0.0),
-                ("turn_off_heaters is off", lambda vsd: None,
+                ("before CANCEL_PRINT_BASE", lambda printer: None, {}, 1, 0.0),
+                ("turn_off_heaters is off", lambda printer: None,
                  {"turn_off_heaters": False}, 1, 150.0),
                 ("the print is paused", pause, {}, 1, 0.0),
-                ("after CANCEL_PRINT_BASE", FakeVirtualSD.do_cancel, {}, 1,
-                 0.0),
+                ("after CANCEL_PRINT_BASE",
+                 lambda printer: printer.vsd.do_cancel(), {}, 1, 0.0),
                 ("after starting another file", load_another, {}, 0, 150.0)):
             with self.subTest(when):
                 printer, guard = make_guard(**config)
@@ -483,8 +483,8 @@ class CancelRoutingTest(unittest.TestCase):
                     lambda t: 25.0)
 
                 def fail(script, printer=printer, macro=macro, heater=heater):
+                    macro(printer)
                     heater.target = 150.0
-                    macro(printer.vsd)
                     raise GCodeError("Must home axis first")
                 printer.gcode.on_script = fail
                 printer.gcode.run("CANCEL_GUARD_BEGIN")
@@ -603,8 +603,6 @@ class CheckpointTest(unittest.TestCase):
         def macro(script):
             self.assertTrue(guard.get_status(0.0)["cancel_requested"])
             request_cancel(printer)
-            reset_file(printer)
-            request_cancel(printer)
         printer.gcode.on_script = macro
         with self.assertRaises(GCodeError):
             printer.gcode.run("CANCEL_GUARD_CHECK")
@@ -619,7 +617,9 @@ class CheckpointTest(unittest.TestCase):
 
                 def macro(script, printer=printer, fails=fails):
                     printer.vsd.do_cancel()
-                    request_cancel(printer)   # no file yet: a repeated click
+                    request_cancel(printer)   # no file: repeated clicks
+                    reset_file(printer)
+                    request_cancel(printer)
                     reset_file(printer, next_file=object())
                     request_cancel(printer)
                     if fails:

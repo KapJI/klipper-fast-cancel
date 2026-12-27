@@ -144,7 +144,7 @@ it can run in the middle of it, so make sure that it:
 - **Doesn't call `SDCARD_RESET_FILE`.** Klipper refuses that command while a
   line of the print file is running. `CANCEL_PRINT_BASE` already closes the
   file.
-- **Doesn't wait for something to heat up**, also not in a macro that it calls.
+- **Doesn't wait for something to heat up**, including in macros that it calls.
   The heaters have just been turned off, so the wait may never end. Pressing
   Cancel again can't stop it, even if it is a `CANCEL_GUARD_` command. If you
   get stuck there, use the emergency stop.
@@ -154,7 +154,7 @@ stops and the console shows the error, but the rest of the macro doesn't run.
 The print may be marked as failed instead of cancelled. The heaters are turned
 off again, unless you set `turn_off_heaters: False` or the macro has already
 loaded another print. Klipper may then run your `on_error_gcode`, so make sure
-that it doesn't turn one on.
+that it doesn't turn a heater on.
 
 ### What happens when you cancel
 
@@ -195,9 +195,9 @@ or use a separate error macro like the one above.
 [cancel_guard]
 #turn_off_heaters: True
 #   Turn off all heaters as soon as a cancel is requested in a guarded
-#   section, without waiting for the current step to finish, again just
-#   before cancel_gcode runs, and after it if it fails, unless it has
-#   loaded another print.
+#   section, without waiting for the current step to finish, and again just
+#   before cancel_gcode runs. Also turn them off again if that macro resets
+#   or replaces the print file, or fails before it has loaded another print.
 #cancel_gcode: CANCEL_PRINT
 #   G-code template run to cancel the print. It must end up calling
 #   Klipper's own CANCEL_PRINT (CANCEL_PRINT_BASE in a macro that renames
@@ -225,7 +225,7 @@ Macros can read `printer.cancel_guard`:
 | Field | Meaning |
 |---|---|
 | `active` | `True` while a guarded section is running in the current print |
-| `cancel_requested` | `True` from when a cancel arrives in a guarded section until your cancel macro has finished, or until it resets or replaces the print file |
+| `cancel_requested` | `True` from when a cancel arrives in a guarded section until your cancel macro has finished, or until the print file is reset or replaced |
 
 ## Limitations
 
