@@ -20,7 +20,8 @@ FALLBACK_INTERVAL = 0.5
 
 # virtual_sdcard internals this module relies on; checked at startup so a
 # Klipper change fails loudly instead of silently disabling the guard
-VSD_ATTRS = ("current_file", "file_position", "cmd_from_sd")
+VSD_ATTRS = ("current_file", "file_position", "cmd_from_sd", "is_active",
+             "do_cancel")
 
 
 class CancelGuard:
@@ -39,6 +40,7 @@ class CancelGuard:
         # The section is active only while that same line is still running.
         self.section = None
         self.cancel_requested = False
+        self.in_cancel_gcode = False
         self.fallback_timer = None
         self.printer.register_event_handler("klippy:connect",
                                             self._handle_connect)
@@ -123,13 +125,27 @@ class CancelGuard:
             with self.gcode.get_mutex():
                 # That line may have cancelled the print or loaded another file
                 if self.cancel_requested:
-                    if self.turn_off_heaters:
-                        self.heaters.turn_off_all_heaters()
-                    self.gcode.run_script_from_command("CANCEL_PRINT")
+                    self._cancel_print_or_stop()
         except Exception:
             logging.exception("cancel_guard: Klipper's cancel failed")
         finally:
             self.cancel_requested = False
+
+    def _cancel_print_or_stop(self):
+        current_file = self.v_sd.current_file
+        try:
+            if self.turn_off_heaters:
+                self.heaters.turn_off_all_heaters()
+            self.gcode.run_script_from_command("CANCEL_PRINT")
+        except Exception:
+            # The macro failed before CANCEL_PRINT_BASE: stop the file as that
+            # does, unless the macro has already moved on to another one
+            if (self.v_sd.is_active()
+                    and self.v_sd.current_file is current_file):
+                if self.turn_off_heaters:
+                    self.heaters.turn_off_all_heaters()
+                self.v_sd.do_cancel()
+            raise
 
     def _handle_reset_file(self):
         # The print is gone, so its cancel must not reach the next one
@@ -145,7 +161,10 @@ class CancelGuard:
             self.fallback_timer = None
 
     def _check(self, gcmd):
-        if not self.cancel_requested or not self._section_active():
+        # A cancel left over from an earlier line's section counts too: that
+        # print is still running, and its heaters are off
+        if (not self.cancel_requested or self.in_cancel_gcode
+                or self._current_line() is None):
             return
         self.section = None
         self._stop_fallback()
@@ -155,9 +174,10 @@ class CancelGuard:
                 # The macro may have set new targets since the cancel arrived
                 self.heaters.turn_off_all_heaters()
             # Inside the SD line, so CANCEL_PRINT_BASE stops the file at once
+            self.in_cancel_gcode = True
             self.gcode.run_script_from_command(self.cancel_template.render())
         finally:
-            self.cancel_requested = False
+            self.cancel_requested = self.in_cancel_gcode = False
         # Abort the rest of the macro that opened the section
         raise gcmd.error("Print cancelled")
 
@@ -201,7 +221,6 @@ class CancelGuard:
 
     def cmd_CANCEL_GUARD_END(self, gcmd):
         self._check(gcmd)
-        # A cancel still pending here is from another line; the fallback has it
         self.section = None
 
     cmd_CANCEL_GUARD_CHECK_help = (

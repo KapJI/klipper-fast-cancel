@@ -73,8 +73,8 @@ else
         echo "${link} is not installed."
     fi
     if [ -f "${exclude_file}" ] && grep -qxF "${exclude_entry}" "${exclude_file}"; then
-        grep -vxF "${exclude_entry}" "${exclude_file}" > "${exclude_file}.tmp" || [ $? -eq 1 ]
-        mv -- "${exclude_file}.tmp" "${exclude_file}"
+        # Keeps the old file if it cannot write the new one
+        sed -i '\#^klippy/extras/cancel_guard\.py$#d' "${exclude_file}"
         echo "Removed ${exclude_entry} from ${exclude_file}"
     fi
     echo "Remove [cancel_guard] and any CANCEL_GUARD_* commands from your"

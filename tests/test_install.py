@@ -58,6 +58,28 @@ class InstallTest(unittest.TestCase):
         self.install()
         self.assertEqual(self.exclude.read_text(), "*.orig\n" + ENTRY + "\n")
 
+    def test_uninstall_can_leave_the_exclude_file_empty(self):
+        self.exclude.write_text(ENTRY + "\n")
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        self.assertEqual(self.exclude.read_text(), "")
+
+    def test_uninstall_ignores_a_leftover_temporary_file(self):
+        self.install()
+        leftover = self.exclude.with_name("exclude.tmp")
+        leftover.write_text("stale\n")
+        leftover.chmod(0o400)
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        self.assertEqual(self.exclude.read_text(), "*.orig\n")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_failed_uninstall_keeps_the_exclude_file(self):
+        self.install()
+        before = self.exclude.read_text()
+        self.exclude.parent.chmod(0o500)      # no new file can be made here
+        self.addCleanup(self.exclude.parent.chmod, 0o700)
+        self.assertNotEqual(self.install("--uninstall").returncode, 0)
+        self.assertEqual(self.exclude.read_text(), before)
+
     def test_leaves_a_file_that_is_not_a_link_alone(self):
         self.link.write_text("mine")
         self.assertEqual(self.install().returncode, 1)
