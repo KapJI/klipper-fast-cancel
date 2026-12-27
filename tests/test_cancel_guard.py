@@ -243,6 +243,14 @@ class FakeWebhooks:
         self._endpoints = {ENDPOINT: self.original_calls.append}
 
 
+class FakePauseResume:
+    def __init__(self):
+        self.calls = []
+
+    def cmd_CLEAR_PAUSE(self, gcmd):
+        self.calls.append("clear")
+
+
 class FakePrinter:
     config_error = ConfigError
 
@@ -253,10 +261,11 @@ class FakePrinter:
         self.toolhead = FakeToolhead()
         self.vsd = FakeVirtualSD()
         self.webhooks = FakeWebhooks()
+        self.pause_resume = FakePauseResume()
         self.objects = {
             "gcode": self.gcode, "heaters": self.heaters,
             "toolhead": self.toolhead, "virtual_sdcard": self.vsd,
-            "webhooks": self.webhooks,
+            "webhooks": self.webhooks, "pause_resume": self.pause_resume,
         }
         self.handlers = {}
         self.start_args = {}
@@ -329,16 +338,17 @@ class StartupTest(unittest.TestCase):
 
     def test_refuses_to_start_without_pause_resume(self):
         printer = FakePrinter()
-        del printer.webhooks._endpoints[ENDPOINT]
+        del printer.objects["pause_resume"]
         cancel_guard.load_config(FakeConfig(printer))
         with self.assertRaisesRegex(ConfigError, r"requires \[pause_resume\]"):
             printer.send_event("klippy:connect")
 
     def test_refuses_to_start_when_klipper_internals_changed(self):
         for owner, attr in (("vsd", "current_file"), ("vsd", "file_position"),
-                            ("vsd", "cmd_from_sd"), ("vsd", "is_active"),
-                            ("vsd", "do_cancel"),
-                            ("webhooks", "_endpoints")):
+                            ("vsd", "cmd_from_sd"), ("vsd", "do_cancel"),
+                            ("pause_resume", "cmd_CLEAR_PAUSE"),
+                            ("webhooks", "_endpoints"),
+                            ("webhooks", "the cancel endpoint")):
             with self.subTest(missing=attr):
                 printer = FakePrinter()
                 full = getattr(printer, owner)
@@ -346,7 +356,10 @@ class StartupTest(unittest.TestCase):
                     name: getattr(full, name) for name in dir(full)
                     if name != attr and not name.startswith("__")}))
                 printer.objects.update(virtual_sdcard=printer.vsd,
-                                       webhooks=printer.webhooks)
+                                       webhooks=printer.webhooks,
+                                       pause_resume=printer.pause_resume)
+                if attr == "the cancel endpoint":
+                    printer.webhooks._endpoints.clear()
                 cancel_guard.load_config(FakeConfig(printer))
                 with self.assertRaisesRegex(ConfigError,
                                             "does not support this"):
@@ -443,15 +456,21 @@ class CancelRoutingTest(unittest.TestCase):
     def test_failing_cancel_macro_still_stops_its_print(self):
         # For example CANCEL_PRINT parks the toolhead before homing. An error
         # that escapes a reactor callback would shut Klipper down.
-        for when, macro, stopped in (
-                ("before CANCEL_PRINT_BASE", lambda vsd: None, 1),
-                ("after CANCEL_PRINT_BASE", FakeVirtualSD.do_cancel, 1),
-                ("after starting another file",
-                 lambda vsd: setattr(vsd, "current_file", object()), 0),
-                ("while the print is paused",
-                 lambda vsd: setattr(vsd, "active", False), 0)):
+        def load_another(vsd):
+            vsd.current_file = object()
+
+        def pause(vsd):                       # ran while the cancel waited
+            vsd.active = False
+        for when, macro, config, stopped, target in (
+                ("before CANCEL_PRINT_BASE", lambda vsd: None, {}, 1, 0.0),
+                ("turn_off_heaters is off", lambda vsd: None,
+                 {"turn_off_heaters": False}, 1, 150.0),
+                ("the print is paused", pause, {}, 1, 0.0),
+                ("after CANCEL_PRINT_BASE", FakeVirtualSD.do_cancel, {}, 1,
+                 150.0),
+                ("after starting another file", load_another, {}, 0, 150.0)):
             with self.subTest(when):
-                printer, guard = make_guard()
+                printer, guard = make_guard(**config)
                 this_file = printer.vsd.current_file
                 heater = printer.heaters.heaters["extruder"] = FakeSensor(
                     lambda t: 25.0)
@@ -468,8 +487,7 @@ class CancelRoutingTest(unittest.TestCase):
                     run_fallback(printer)
                 self.assertIn("Must home axis first", logs.output[0])
                 self.assertEqual(printer.vsd.cancelled, [this_file] * stopped)
-                if when == "before CANCEL_PRINT_BASE":
-                    self.assertEqual(heater.target, 0.0)
+                self.assertEqual(heater.target, target)
                 request_cancel(printer)       # a later cancel still works
                 self.assertEqual(printer.webhooks.original_calls,
                                  ["web_request"])
@@ -573,16 +591,28 @@ class CheckpointTest(unittest.TestCase):
         request_cancel(printer)               # a later cancel works again
         self.assertEqual(printer.webhooks.original_calls, ["web_request"])
 
-    def test_guarded_command_in_cancel_gcode_does_not_cancel_again(self):
-        printer, guard = make_guard()
-        printer.gcode.on_script = (
-            lambda script: printer.gcode.run("CANCEL_GUARD_CHECK"))
-        for cancels in (1, 2):                # the second print works too
-            printer.gcode.run("CANCEL_GUARD_BEGIN")
-            request_cancel(printer)
-            with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-                printer.gcode.run("CANCEL_GUARD_CHECK")
-            self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"] * cancels)
+    def test_guarded_command_in_the_cancel_macro_does_not_cancel_again(self):
+        # A passed-on cancel can run between a failed line and its error
+        # G-code, when Klipper still reports a running print file line
+        for passed_on in (False, True):
+            with self.subTest(passed_on=passed_on):
+                printer, guard = make_guard()
+                finished = []
+
+                def macro(script, printer=printer, finished=finished):
+                    printer.gcode.run("CANCEL_GUARD_CHECK")
+                    finished.append(script)
+                printer.gcode.on_script = macro
+                for cancels in (1, 2):        # the second print works too
+                    printer.gcode.run("CANCEL_GUARD_BEGIN")
+                    request_cancel(printer)
+                    if passed_on:
+                        printer.vsd.file_position += 30
+                        run_fallback(printer)
+                    else:
+                        with self.assertRaisesRegex(GCodeError, "cancelled"):
+                            printer.gcode.run("CANCEL_GUARD_CHECK")
+                    self.assertEqual(finished, ["CANCEL_PRINT"] * cancels)
 
     def test_failing_cancel_gcode_still_aborts_the_macro(self):
         printer, guard = make_guard()
@@ -658,6 +688,57 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaises(GCodeError):
             printer.gcode.run("CANCEL_GUARD_CHECK")
         self.assertEqual(printer.gcode.scripts, ["MY_CANCEL REASON=guard"])
+
+
+class LatePauseTest(unittest.TestCase):
+    """A PAUSE that waited for the cancelled line runs right after it."""
+
+    def cancel_then_pause(self, macro=FakeVirtualSD.do_cancel,
+                          passed_on=False, next_file=None):
+        printer, guard = make_guard()
+        printer.gcode.on_script = lambda script: macro(printer.vsd)
+        printer.gcode.run("CANCEL_GUARD_BEGIN")
+        request_cancel(printer)
+        if passed_on:
+            printer.vsd.file_position += 30
+            run_fallback(printer)
+        else:
+            with self.assertRaises(GCodeError):
+                printer.gcode.run("CANCEL_GUARD_CHECK")
+
+        def waiting_pause():
+            printer.pause_resume.calls.append("PAUSE")
+            if next_file is not None:
+                printer.vsd.current_file = next_file
+        printer.gcode.mutex.rest_of_line = waiting_pause
+        return printer, guard
+
+    def test_is_cleared_without_running_a_macro(self):
+        def fail(vsd):
+            raise GCodeError("Must home axis first")
+        for case in ({}, {"macro": fail}, {"passed_on": True}):
+            with self.subTest(**case):
+                printer, guard = self.cancel_then_pause(**case)
+                printer.reactor.run_callbacks()
+                self.assertEqual(printer.pause_resume.calls,
+                                 ["PAUSE", "clear"])
+                self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
+
+    def test_pause_of_a_print_that_can_go_on_is_kept(self):
+        # Another file, or a CANCEL_PRINT macro that only pauses to ask first
+        for case in ({"next_file": object()},
+                     {"passed_on": True, "macro": lambda vsd: None}):
+            with self.subTest(**case):
+                printer, guard = self.cancel_then_pause(**case)
+                printer.reactor.run_callbacks()
+                self.assertEqual(printer.pause_resume.calls, ["PAUSE"])
+
+    def test_failure_to_clear_does_not_shut_klipper_down(self):
+        printer, guard = self.cancel_then_pause()
+        guard.clear_pause = None              # calling it raises
+        with self.assertLogs(level="ERROR") as logs:
+            printer.reactor.run_callbacks()
+        self.assertIn("clearing the pause failed", logs.output[0])
 
 
 class WaitTemperatureTest(unittest.TestCase):

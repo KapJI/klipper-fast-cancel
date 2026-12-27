@@ -20,8 +20,7 @@ FALLBACK_INTERVAL = 0.5
 
 # virtual_sdcard internals this module relies on; checked at startup so a
 # Klipper change fails loudly instead of silently disabling the guard
-VSD_ATTRS = ("current_file", "file_position", "cmd_from_sd", "is_active",
-             "do_cancel")
+VSD_ATTRS = ("current_file", "file_position", "cmd_from_sd", "do_cancel")
 
 
 class CancelGuard:
@@ -35,7 +34,7 @@ class CancelGuard:
         self.turn_off_heaters = config.getboolean("turn_off_heaters", True)
         self.heaters = self.printer.load_object(config, "heaters")
         self.v_sd = self.toolhead = None
-        self.orig_cancel = None
+        self.orig_cancel = self.clear_pause = None
         # The SD file and position of the line that ran CANCEL_GUARD_BEGIN.
         # The section is active only while that same line is still running.
         self.section = None
@@ -59,17 +58,22 @@ class CancelGuard:
         if self.v_sd is None:
             raise self.printer.config_error(
                 "[cancel_guard] requires [virtual_sdcard]")
+        pause_resume = self.printer.lookup_object("pause_resume", None)
+        if pause_resume is None:
+            raise self.printer.config_error(
+                "[cancel_guard] requires [pause_resume]")
+        self.clear_pause = getattr(pause_resume, "cmd_CLEAR_PAUSE", None)
         missing = [a for a in VSD_ATTRS if not hasattr(self.v_sd, a)]
         webhooks = self.printer.lookup_object("webhooks")
         endpoints = getattr(webhooks, "_endpoints", None)
-        if missing or not isinstance(endpoints, dict):
+        if (missing or self.clear_pause is None
+                or not isinstance(endpoints, dict)
+                or CANCEL_ENDPOINT not in endpoints):
             raise self.printer.config_error(
                 "[cancel_guard] does not support this Klipper version"
-                " (virtual_sdcard or webhooks internals changed)."
-                " Update klipper-cancel-guard, or remove [cancel_guard].")
-        if CANCEL_ENDPOINT not in endpoints:
-            raise self.printer.config_error(
-                "[cancel_guard] requires [pause_resume]")
+                " (virtual_sdcard, pause_resume or webhooks internals"
+                " changed). Update klipper-cancel-guard, or remove"
+                " [cancel_guard].")
         self.orig_cancel = endpoints[CANCEL_ENDPOINT]
         endpoints[CANCEL_ENDPOINT] = self._handle_cancel_request
 
@@ -128,24 +132,43 @@ class CancelGuard:
                     self._cancel_print_or_stop()
         except Exception:
             logging.exception("cancel_guard: Klipper's cancel failed")
-        finally:
-            self.cancel_requested = False
 
     def _cancel_print_or_stop(self):
-        current_file = self.v_sd.current_file
+        this_file = self.v_sd.current_file
         try:
-            if self.turn_off_heaters:
-                self.heaters.turn_off_all_heaters()
-            self.gcode.run_script_from_command("CANCEL_PRINT")
+            self._run_cancel(lambda: "CANCEL_PRINT")
         except Exception:
             # The macro failed before CANCEL_PRINT_BASE: stop the file as that
-            # does, unless the macro has already moved on to another one
-            if (self.v_sd.is_active()
-                    and self.v_sd.current_file is current_file):
+            # does, also if it is paused, but never another one
+            if self.v_sd.current_file is this_file:
                 if self.turn_off_heaters:
                     self.heaters.turn_off_all_heaters()
                 self.v_sd.do_cancel()
             raise
+
+    def _run_cancel(self, render, ended_file=None):
+        try:
+            if self.turn_off_heaters:
+                # The macro may have set new targets since the cancel arrived
+                self.heaters.turn_off_all_heaters()
+            self.in_cancel_gcode = True
+            self.gcode.run_script_from_command(render())
+        finally:
+            self.cancel_requested = self.in_cancel_gcode = False
+            self.reactor.register_callback(
+                lambda eventtime: self._clear_late_pause(ended_file))
+
+    def _clear_late_pause(self, ended_file):
+        # The mutex is first come, first served, so each PAUSE that waited for
+        # the cancel has run by now. It left Klipper paused without a print,
+        # and Klipper would ignore pauses in the next one.
+        try:
+            with self.gcode.get_mutex():
+                if self.v_sd.current_file in (None, ended_file):
+                    # Klipper's own command, not a macro that replaces it
+                    self.clear_pause(None)
+        except Exception:
+            logging.exception("cancel_guard: clearing the pause failed")
 
     def _handle_reset_file(self):
         # The print is gone, so its cancel must not reach the next one
@@ -169,15 +192,9 @@ class CancelGuard:
         self.section = None
         self._stop_fallback()
         logging.info("cancel_guard: cancelling the print")
-        try:
-            if self.turn_off_heaters:
-                # The macro may have set new targets since the cancel arrived
-                self.heaters.turn_off_all_heaters()
-            # Inside the SD line, so CANCEL_PRINT_BASE stops the file at once
-            self.in_cancel_gcode = True
-            self.gcode.run_script_from_command(self.cancel_template.render())
-        finally:
-            self.cancel_requested = self.in_cancel_gcode = False
+        # Inside the SD line, so CANCEL_PRINT_BASE stops the file at once. If
+        # cancel_gcode fails, the file stays loaded, but this line ends it.
+        self._run_cancel(self.cancel_template.render, self.v_sd.current_file)
         # Abort the rest of the macro that opened the section
         raise gcmd.error("Print cancelled")
 

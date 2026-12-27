@@ -229,9 +229,13 @@ Macros can read `printer.cancel_guard`:
 - **Only prints from the virtual SD card are guarded.** Running `START_PRINT`
   by hand from the console is not guarded.
 - **Pause is not sped up.** A pause waits for the start macro to finish. If
-  you press Pause and then Cancel, the print is cancelled first and the pause
-  runs after it. Run `CLEAR_PAUSE` before the next print, or Klipper takes it
-  for already paused and won't pause it.
+  you also cancel, your `PAUSE` macro can still run after the print is
+  cancelled. Make sure that it only moves a homed printer and doesn't turn on a
+  heater. cancel-guard then clears the pause.
+- **A pause that comes just after the cancel can stay.** This can happen with a
+  filament runout sensor, which waits before it pauses. Klipper then stays
+  paused and ignores Pause and filament runout in the next print. If your
+  printer shows as paused after a cancel, run `CLEAR_PAUSE` first.
 - **A section ends with the print file line that opened it.** If `START_PRINT`
   ends without `CANCEL_GUARD_END`, a cancel still pending then stops the print
   at the next guarded command. Without one, it is passed to Klipper's normal
@@ -240,12 +244,12 @@ Macros can read `printer.cancel_guard`:
   `CANCEL_GUARD_END` never stops cancels from working later in the print.
 - **Sections don't nest.** The first `CANCEL_GUARD_END` ends the section, even
   if it is in a macro that `START_PRINT` calls.
-- **It relies on Klipper internals:** the `pause_resume/cancel` endpoint and
-  how `virtual_sdcard` runs a file. If the endpoint or a `virtual_sdcard`
-  attribute it needs is missing at startup, Klipper stops with a configuration
-  error that starts with `[cancel_guard]`. Update cancel-guard, or remove
-  `[cancel_guard]` and the commands from your config. It can't detect other
-  changes, so repeat the check below after you update Klipper.
+- **It relies on Klipper internals:** how `virtual_sdcard` runs a file, and the
+  cancel request and `CLEAR_PAUSE` in `pause_resume`. If one that it needs is
+  missing at startup, Klipper stops with the configuration error
+  `[cancel_guard] does not support this Klipper version`. Update cancel-guard,
+  or remove `[cancel_guard]` and the commands from your config. It can't detect
+  other changes, so repeat the check below after you update Klipper.
 
 ## Check that it works
 
