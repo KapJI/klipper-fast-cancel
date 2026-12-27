@@ -32,7 +32,10 @@ is inside a *guarded section*, it takes over cancel requests from Moonraker.
   are standard in Mainsail, Fluidd and KIAUH setups.
 - Prints started from Klipper's virtual SD card, which is how Moonraker
   starts every print.
-- Tested with Klipper v0.14.0 and Moonraker v0.11.0 on a Raspberry Pi 5.
+- Python 3.9 or newer in Klipper's environment. Check it with
+  `~/klippy-env/bin/python --version`.
+- Klipper v0.14.0 or newer. The cancel handling was tested with v0.14.0 and
+  the December 2026 development version, running without printer hardware.
 
 ## Install
 
@@ -94,6 +97,11 @@ Wrap the slow part of `START_PRINT` in `CANCEL_GUARD_BEGIN` and
 | `M109 S250` | `M104 S250` then `CANCEL_GUARD_WAIT_HEATER HEATER=extruder` |
 | `G4 P600000` (heat soak) | `CANCEL_GUARD_DWELL SECONDS=600` |
 
+**Replace every `M109`, `M190` and `TEMPERATURE_WAIT` in the section**,
+including those in macros that it calls. A cancel turns the heaters off, so a
+plain wait may then never reach its temperature. Klipper stays stuck in it
+until you use the emergency stop.
+
 Add `CANCEL_GUARD_CHECK` between long steps that can't be interrupted, so a
 cancel takes effect right after them. For example:
 
@@ -118,6 +126,25 @@ gcode:
 ```
 
 Your slicer keeps calling `START_PRINT` as one line; nothing changes there.
+Keep the whole section inside that macro. It doesn't work as separate lines in
+your slicer's start G-code, because a section ends with the line of the print
+file that started it.
+
+### Check your `CANCEL_PRINT` macro
+
+Without cancel-guard, `CANCEL_PRINT` runs after the start macro finishes. Now
+it can run in the middle of it, so make sure that it:
+
+- **Works before homing.** If it parks the toolhead, do that only when
+  `"xyz" in printer.toolhead.homed_axes`.
+- **Doesn't call `SDCARD_RESET_FILE`.** Klipper refuses that command while a
+  line of the print file is running. `CANCEL_PRINT_BASE` already closes the
+  file.
+
+If `CANCEL_PRINT` fails at a guarded step, the print still stops, but it may
+be marked as failed instead of cancelled. If it fails after a section that
+ended without `CANCEL_GUARD_END`, the print goes on, with the heaters off until
+a command sets a temperature. Use the emergency stop, then fix the macro.
 
 ### What happens when you cancel
 
@@ -127,7 +154,8 @@ Your slicer keeps calling `START_PRINT` as one line; nothing changes there.
    off, stopping at the next guarded step` to the console.
 3. At the next guarded wait (within a second) or checkpoint, it runs your
    `CANCEL_PRINT` macro. The print is marked **cancelled**, as with a normal
-   cancel.
+   cancel. The heaters are turned off again just before, in case your start
+   macro set a temperature after the cancel.
 4. It then stops the rest of `START_PRINT` by raising the error
    `Print cancelled`, which you'll see in the console.
 
@@ -136,6 +164,9 @@ already cancelled at that point, so if `on_error_gcode` sends a notification
 or moves the toolhead, skip that when the print state is `cancelled`:
 
 ```ini
+# In your existing [virtual_sdcard] section:
+#   on_error_gcode: _PRINT_ERROR
+
 [gcode_macro _PRINT_ERROR]
 gcode:
   TURN_OFF_HEATERS
@@ -154,7 +185,8 @@ or use a separate error macro like the one above.
 [cancel_guard]
 #turn_off_heaters: True
 #   Turn off all heaters as soon as a cancel is requested in a guarded
-#   section, without waiting for the current step to finish.
+#   section, without waiting for the current step to finish, and again just
+#   before cancel_gcode runs.
 #cancel_gcode: CANCEL_PRINT
 #   G-code template run to cancel the print. It must end up calling
 #   Klipper's own CANCEL_PRINT (CANCEL_PRINT_BASE in a macro that renames
@@ -166,11 +198,11 @@ or use a separate error macro like the one above.
 
 | Command | What it does |
 |---|---|
-| `CANCEL_GUARD_BEGIN` | Starts a guarded section. It must run from a print; from the console it reports that cancels are not guarded. |
+| `CANCEL_GUARD_BEGIN` | Starts a guarded section. Cancels the print if an earlier cancel is still pending. It must run from a print; from the console it reports that cancels are not guarded. |
 | `CANCEL_GUARD_END` | Ends the section. Cancels the print if a cancel arrived during the last step. |
 | `CANCEL_GUARD_CHECK` | Cancels the print here if a cancel was requested. |
-| `CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=<name> [MINIMUM=<t>] [MAXIMUM=<t>]` | Same as `TEMPERATURE_WAIT`. `SENSOR` is a heater or a sensor such as `temperature_sensor chamber`. |
-| `CANCEL_GUARD_WAIT_HEATER HEATER=<name>` | Waits for a heater to settle at its target, like the wait in `M109` and `M190`. Returns at once if the target is 0. |
+| `CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=<name> [MINIMUM=<t>] [MAXIMUM=<t>]` | Same as `TEMPERATURE_WAIT`. `SENSOR` is a heater or a sensor. Quote a name with a space: `SENSOR="temperature_sensor chamber"`. |
+| `CANCEL_GUARD_WAIT_HEATER HEATER=<name>` | Waits for a heater to settle at its target, like the wait in `M109` and `M190`. Returns at once if the target is 0. For `[heater_generic chamber]`, use `HEATER=chamber`. |
 | `CANCEL_GUARD_DWELL SECONDS=<s>` | Waits for current moves to finish, then dwells. Use it for heat soak. |
 
 The waits and `CANCEL_GUARD_CHECK` also work outside a guarded section. There
@@ -181,7 +213,7 @@ Macros can read `printer.cancel_guard`:
 | Field | Meaning |
 |---|---|
 | `active` | `True` while a guarded section is running in the current print |
-| `cancel_requested` | `True` after a cancel arrived and before the print stopped |
+| `cancel_requested` | `True` from when a cancel arrives until your cancel macro has finished |
 
 ## Limitations
 
@@ -192,10 +224,17 @@ Macros can read `printer.cancel_guard`:
   in the console still waits for the start macro to finish.
 - **Only prints from the virtual SD card are guarded.** Running `START_PRINT`
   by hand from the console is not guarded.
-- **A section ends with the macro that opened it.** If `START_PRINT` ends
-  without `CANCEL_GUARD_END`, the guard stops at the end of that macro, and a
-  cancel still pending then is passed to Klipper's normal cancel. A missing
+- **Pause is not sped up.** A pause waits for the start macro to finish. If
+  you press Pause and then Cancel, the print is cancelled first and the pause
+  runs after it. Run `CLEAR_PAUSE` before the next print, or Klipper takes it
+  for already paused and won't pause it.
+- **A section ends with the print file line that opened it.** If `START_PRINT`
+  ends without `CANCEL_GUARD_END`, a cancel still pending then is passed to
+  Klipper's normal cancel within about half a second, or after the line that
+  is running then. A missing
   `CANCEL_GUARD_END` never stops cancels from working later in the print.
+- **Sections don't nest.** The first `CANCEL_GUARD_END` ends the section, even
+  if it is in a macro that `START_PRINT` calls.
 - **It relies on Klipper internals:** the `pause_resume/cancel` endpoint and
   some `virtual_sdcard` attributes. If a Klipper update changes them, Klipper
   stops with the configuration error `[cancel_guard] does not support this
@@ -204,22 +243,33 @@ Macros can read `printer.cancel_guard`:
 
 ## Check that it works
 
-Make a small test file and print it with the bed empty. It only heats the
-bed to 40 °C and doesn't move anything:
+Add a test macro to `printer.cfg` and restart Klipper. It only heats the bed to
+40 °C and doesn't move anything:
+
+```ini
+[gcode_macro CANCEL_GUARD_TEST]
+gcode:
+  CANCEL_GUARD_BEGIN
+  M140 S40
+  CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=heater_bed MINIMUM=40
+  CANCEL_GUARD_DWELL SECONDS=300
+  CANCEL_GUARD_END
+```
+
+Then upload a file named `cancel_test.gcode` with these two lines, and print
+it with the bed empty. The comment matters: Klipper skips the last line of a
+file that doesn't end with a line break.
 
 ```gcode
-CANCEL_GUARD_BEGIN
-M140 S40
-CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=heater_bed MINIMUM=40
-CANCEL_GUARD_DWELL SECONDS=300
-CANCEL_GUARD_END
+CANCEL_GUARD_TEST
+; end of test
 ```
 
 During the dwell, press **Cancel**. Within about a second the bed target
 should drop to 0, the console should show `Cancel requested` and then `Print
-cancelled`, and the job should be marked cancelled. Note that your
-`CANCEL_PRINT` macro runs, so it may park the toolhead if the printer is
-homed.
+cancelled`, and the job should be marked cancelled. Your `CANCEL_PRINT` macro
+runs too, so it may park the toolhead if the printer is homed. Remove the test
+macro afterwards.
 
 ## Uninstall
 
@@ -233,11 +283,8 @@ Remove `[cancel_guard]`, the `CANCEL_GUARD_*` commands and the
 
 ## Development
 
-The tests use only the Python standard library:
-
-```sh
-python3 -m unittest discover -s tests -v
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to run the checks and send a
+change.
 
 ## License
 

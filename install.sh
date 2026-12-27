@@ -4,6 +4,8 @@
 # Links cancel_guard.py into Klipper's extras folder, so `git pull` here (or
 # Moonraker's update manager) updates it, and hides the link from Klipper's
 # git status so Klipper updates keep working.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
 set -euo pipefail
 
 usage() {
@@ -52,6 +54,10 @@ if [ "${action}" = install ]; then
     echo "Linked ${link} -> ${target}"
     if [ -d "${klipper_dir}/.git" ] && ! grep -qxF "${exclude_entry}" "${exclude_file}" 2>/dev/null; then
         mkdir -p "$(dirname "${exclude_file}")"
+        # Don't join a last line that has no newline
+        if [ -s "${exclude_file}" ] && [ -n "$(tail -c 1 "${exclude_file}")" ]; then
+            echo >> "${exclude_file}"
+        fi
         echo "${exclude_entry}" >> "${exclude_file}"
         echo "Added ${exclude_entry} to ${exclude_file}"
     fi
@@ -67,7 +73,7 @@ else
         echo "${link} is not installed."
     fi
     if [ -f "${exclude_file}" ] && grep -qxF "${exclude_entry}" "${exclude_file}"; then
-        grep -vxF "${exclude_entry}" "${exclude_file}" > "${exclude_file}.tmp" || true
+        grep -vxF "${exclude_entry}" "${exclude_file}" > "${exclude_file}.tmp" || [ $? -eq 1 ]
         mv -- "${exclude_file}.tmp" "${exclude_file}"
         echo "Removed ${exclude_entry} from ${exclude_file}"
     fi

@@ -39,10 +39,11 @@ class CancelGuard:
         # The section is active only while that same line is still running.
         self.section = None
         self.cancel_requested = False
-        self.pending_request = None
         self.fallback_timer = None
         self.printer.register_event_handler("klippy:connect",
                                             self._handle_connect)
+        self.printer.register_event_handler("virtual_sdcard:reset_file",
+                                            self._handle_reset_file)
         for cmd in ("BEGIN", "END", "CHECK", "WAIT_TEMPERATURE",
                     "WAIT_HEATER", "DWELL"):
             name = "CANCEL_GUARD_" + cmd
@@ -86,12 +87,12 @@ class CancelGuard:
 
     # Cancel requests from Moonraker (Fluidd, Mainsail, KlipperScreen, ...)
     def _handle_cancel_request(self, web_request):
+        if self.cancel_requested:
+            # Already being handled; CANCEL_PRINT must not run twice
+            return
         if not self._section_active():
             return self.orig_cancel(web_request)
-        if self.cancel_requested:
-            return
         self.cancel_requested = True
-        self.pending_request = web_request
         logging.info("cancel_guard: cancel requested in a guarded section")
         if self.turn_off_heaters:
             self.heaters.turn_off_all_heaters()
@@ -107,22 +108,38 @@ class CancelGuard:
     def _check_fallback(self, eventtime):
         # The section ended (no CANCEL_GUARD_END, or the macro failed) before
         # anything consumed the request: hand it to Klipper's normal cancel.
-        if not self.cancel_requested:
-            self.fallback_timer = None
-            return self.reactor.NEVER
         if self._section_active():
             return eventtime + FALLBACK_INTERVAL
-        web_request = self.pending_request
-        self._reset()
+        self._stop_fallback()
         logging.info("cancel_guard: section ended, passing cancel to Klipper")
-        self.reactor.register_callback(
-            lambda e: self.orig_cancel(web_request))
+        self.reactor.register_callback(self._run_klipper_cancel)
         return self.reactor.NEVER
 
-    def _reset(self):
+    def _run_klipper_cancel(self, eventtime):
+        # Same as Klipper's handler, which also waits for the running line.
+        # The web request was already answered, so there is nobody to report an
+        # error to. Klipper shuts down if one escapes a reactor callback.
+        try:
+            with self.gcode.get_mutex():
+                # That line may have cancelled the print or loaded another file
+                if self.cancel_requested:
+                    if self.turn_off_heaters:
+                        self.heaters.turn_off_all_heaters()
+                    self.gcode.run_script_from_command("CANCEL_PRINT")
+        except Exception:
+            logging.exception("cancel_guard: Klipper's cancel failed")
+        finally:
+            self.cancel_requested = False
+
+    def _handle_reset_file(self):
+        # The print is gone, so its cancel must not reach the next one
+        if self.cancel_requested and self.turn_off_heaters:
+            self.heaters.turn_off_all_heaters()
         self.section = None
         self.cancel_requested = False
-        self.pending_request = None
+        self._stop_fallback()
+
+    def _stop_fallback(self):
         if self.fallback_timer is not None:
             self.reactor.unregister_timer(self.fallback_timer)
             self.fallback_timer = None
@@ -130,10 +147,17 @@ class CancelGuard:
     def _check(self, gcmd):
         if not self.cancel_requested or not self._section_active():
             return
-        self._reset()
+        self.section = None
+        self._stop_fallback()
         logging.info("cancel_guard: cancelling the print")
-        # Inside the SD line, so CANCEL_PRINT_BASE can stop the file at once
-        self.gcode.run_script_from_command(self.cancel_template.render())
+        try:
+            if self.turn_off_heaters:
+                # The macro may have set new targets since the cancel arrived
+                self.heaters.turn_off_all_heaters()
+            # Inside the SD line, so CANCEL_PRINT_BASE stops the file at once
+            self.gcode.run_script_from_command(self.cancel_template.render())
+        finally:
+            self.cancel_requested = False
         # Abort the rest of the macro that opened the section
         raise gcmd.error("Print cancelled")
 
@@ -156,14 +180,13 @@ class CancelGuard:
         try:
             return self.heaters.lookup_heater(name)
         except self.printer.config_error:
-            raise gcmd.error("Unknown heater '%s'" % (name,))
+            raise gcmd.error("Unknown heater '%s'" % (name,)) from None
 
     # G-Code commands
     cmd_CANCEL_GUARD_BEGIN_help = (
         "Start a section of a print macro that a cancel can interrupt")
 
     def cmd_CANCEL_GUARD_BEGIN(self, gcmd):
-        self._reset()
         line = self._current_line()
         if line is None:
             gcmd.respond_info(
@@ -171,12 +194,15 @@ class CancelGuard:
                 " print, cancels are not guarded")
             return
         self.section = line
+        # A cancel from an earlier section may still be pending
+        self._check(gcmd)
 
     cmd_CANCEL_GUARD_END_help = "End the guarded section"
 
     def cmd_CANCEL_GUARD_END(self, gcmd):
         self._check(gcmd)
-        self._reset()
+        # A cancel still pending here is from another line; the fallback has it
+        self.section = None
 
     cmd_CANCEL_GUARD_CHECK_help = (
         "Stop here if a cancel was requested in the guarded section")
@@ -212,10 +238,12 @@ class CancelGuard:
 
     def cmd_CANCEL_GUARD_WAIT_HEATER(self, gcmd):
         heater = self._lookup_heater(gcmd, gcmd.get("HEATER"))
-        # M109/M190 skip the wait for a target of 0; waiting would never end
-        if heater.get_temp(self.reactor.monotonic())[1] == 0.:
-            return
-        self._wait(gcmd, lambda eventtime: not heater.check_busy(eventtime))
+
+        def is_done(eventtime):
+            # M109/M190 skip a target of 0; waiting for it would never end
+            return (heater.get_temp(eventtime)[1] == 0.
+                    or not heater.check_busy(eventtime))
+        self._wait(gcmd, is_done)
 
     cmd_CANCEL_GUARD_DWELL_help = "Cancellable dwell (G4) in seconds"
 
