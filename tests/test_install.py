@@ -2,6 +2,7 @@
 
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
+
 import os
 import pathlib
 import subprocess
@@ -30,24 +31,30 @@ class InstallTest(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(
-            ("git",) + args, cwd=self.klipper, check=True,
-            capture_output=True, text=True).stdout
+            ("git",) + args,
+            cwd=self.klipper,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
 
     def install(self, *args):
         return subprocess.run(
             (str(REPO / "install.sh"),) + args,
             env=dict(os.environ, HOME=str(self.home)),
-            capture_output=True, text=True)
+            capture_output=True,
+            text=True,
+        )
 
     def test_installs_a_link_hidden_from_klippers_git_status(self):
         for run in ("first", "repeated"):
             with self.subTest(run):
                 self.assertEqual(self.install().returncode, 0)
-                self.assertEqual(self.link.resolve(),
-                                 REPO / "fast_cancel.py")
+                self.assertEqual(self.link.resolve(), REPO / "fast_cancel.py")
                 self.assertEqual(self.git("status", "--porcelain"), "")
-                self.assertEqual(self.exclude.read_text(),
-                                 "*.orig\n" + ENTRY + "\n")
+                self.assertEqual(
+                    self.exclude.read_text(), "*.orig\n" + ENTRY + "\n"
+                )
 
     def test_uninstall_restores_the_checkout(self):
         self.install()
@@ -77,7 +84,7 @@ class InstallTest(unittest.TestCase):
     def test_failed_uninstall_keeps_the_exclude_file(self):
         self.install()
         before = self.exclude.read_text()
-        self.exclude.parent.chmod(0o500)      # no new file can be made here
+        self.exclude.parent.chmod(0o500)  # no new file can be made here
         self.addCleanup(self.exclude.parent.chmod, 0o700)
         self.assertNotEqual(self.install("--uninstall").returncode, 0)
         self.assertEqual(self.exclude.read_text(), before)
@@ -105,8 +112,9 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(self.install().returncode, 0)
                 self.assertEqual(plugin.resolve(), REPO / "fast_cancel.py")
                 self.assertFalse(os.path.lexists(self.link))
-                self.assertEqual(self.exclude.read_text(),
-                                 "*.orig\n" + PLUGIN_ENTRY + "\n")
+                self.assertEqual(
+                    self.exclude.read_text(), "*.orig\n" + PLUGIN_ENTRY + "\n"
+                )
                 self.assertEqual(self.install("--uninstall").returncode, 0)
                 self.assertFalse(os.path.lexists(plugin))
                 self.assertEqual(self.exclude.read_text(), "*.orig\n")
