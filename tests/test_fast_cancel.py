@@ -9,8 +9,11 @@ This file may be distributed under the terms of the GNU GPLv3 license.
 
 import functools
 import os
+import runpy
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 
@@ -276,6 +279,7 @@ class FakePrinter:
         }
         self.handlers = {}
         self.start_args = {}
+        self.log = []
         self.shutdown = False
 
     def get_reactor(self):
@@ -306,6 +310,9 @@ class FakePrinter:
 
     def is_shutdown(self):
         return self.shutdown
+
+    def set_rollover_info(self, name, info):
+        self.log.append(info)
 
 
 class FakeConfig:
@@ -362,6 +369,32 @@ class LoadTest(unittest.TestCase):
 
 
 class StartupTest(unittest.TestCase):
+    def test_logs_which_committed_module_git_checked_out(self):
+        with tempfile.TemporaryDirectory() as checkout:
+
+            def git(*args):
+                return subprocess.run(
+                    ("git",) + args,
+                    cwd=checkout,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                ).stdout.strip()
+
+            for name in ("fast_cancel.py", ".gitattributes"):
+                shutil.copy(os.path.join(REPO, name), checkout)
+            module = os.path.join(checkout, "fast_cancel.py")
+            git("init", "-q")
+            git("add", ".")
+            os.remove(module)
+            git("checkout", "--", "fast_cancel.py")
+            printer = FakePrinter()
+            runpy.run_path(module)["load_config"](FakeConfig(printer))
+            blob = git("rev-parse", ":fast_cancel.py")
+        self.assertEqual(
+            printer.log, ["fast_cancel: module version $Id: %s $" % (blob,)]
+        )
+
     def test_wraps_klippers_cancel_endpoint(self):
         printer, guard = make_guard()
         self.assertEqual(

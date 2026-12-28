@@ -103,6 +103,7 @@ if TYPE_CHECKING:
         def register_event_handler(
             self, event: str, callback: Callable[[], None]
         ) -> None: ...
+        def set_rollover_info(self, name: str, info: str) -> None: ...
         @overload
         def load_object(
             self, config: Config, section: Literal["gcode_macro"]
@@ -128,6 +129,10 @@ if TYPE_CHECKING:
         def get_printer(self) -> Printer: ...
         def getboolean(self, option: str, default: bool) -> bool: ...
 
+
+# Git writes the ID of this file's committed content here at checkout, see
+# .gitattributes. Local edits do not change it.
+VERSION = "$Id$"
 
 CANCEL_ENDPOINT = "pause_resume/cancel"
 # Klipper's own temperature waits poll once a second
@@ -162,6 +167,10 @@ class FastCancel:
         self.cancel_requested = False
         self.in_cancel_gcode = False
         self.fallback_timer: object | None = None
+        # Klipper repeats this line in each new klippy.log
+        self.printer.set_rollover_info(
+            "fast_cancel", "fast_cancel: module version %s" % (VERSION,)
+        )
         self.printer.register_event_handler(
             "klippy:connect", self._handle_connect
         )

@@ -1,0 +1,64 @@
+name: Bug report
+description: A cancel, a guarded wait or the installer does not work as the README says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove passwords, tokens and anything else private from your config and log.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: firmware
+    attributes:
+      label: Klipper or Kalico?
+      options:
+        - Klipper
+        - Kalico
+    validations:
+      required: true
+  - type: input
+    id: firmware-version
+    attributes:
+      label: Klipper or Kalico version
+      description: The `Git version` line in `klippy.log`.
+    validations:
+      required: true
+  - type: input
+    id: module-version
+    attributes:
+      label: Module version
+      description: "The `fast_cancel: module version` line in `klippy.log`. If there is none, say so."
+    validations:
+      required: true
+  - type: dropdown
+    id: local-edits
+    attributes:
+      label: Have you edited fast_cancel.py yourself?
+      description: The module version does not show local edits.
+      options:
+        - "No"
+        - Yes, and I describe the edit above
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: Your `[fast_cancel]` section, start macro and `CANCEL_PRINT` macro.
+      render: ini
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Lines from klippy.log
+      description: From the start of the print until after the cancel. For a startup error, from the start of Klipper to the error.
+      render: text
+    validations:
+      required: true
