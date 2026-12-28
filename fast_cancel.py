@@ -15,8 +15,8 @@ import logging
 
 # Klipper ships no type hints. These describe only the parts used here, for
 # the type checker: Python skips the block and imports nothing from it. Hints
-# that use these names or "|" are in quotes, because Python 3.9 would evaluate
-# them.
+# that use these names or "|" are in quotes: Python 3.9 evaluates the hints on
+# functions and class attributes when it loads the module, and would fail.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable
