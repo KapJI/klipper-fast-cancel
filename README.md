@@ -23,8 +23,7 @@ and KlipperScreen.
 Klipper runs a whole G-code macro as one block. A cancel request is queued
 behind it, and `TEMPERATURE_WAIT`, `M109` and `M190` only stop waiting when
 the temperature is reached. No macro can break into that wait. Kalico has a
-console command that can, `HEATER_INTERRUPT`, but the print is then marked as
-failed instead of cancelled.
+console command that can, `HEATER_INTERRUPT`, but it doesn't cancel the print.
 
 fast-cancel adds cancellable versions of those waits. While your start macro
 is inside a *guarded section*, it takes over cancel requests from Moonraker.
@@ -125,8 +124,12 @@ the first extruder; after `M104 T1 S250`, wait with `HEATER=extruder1`.
 **Replace every `M109`, `M190` and `TEMPERATURE_WAIT` in the section**,
 including those in macros that it calls. A cancel turns the heaters off, so a
 plain wait may then never reach its temperature. Klipper stays stuck in it
-until you use the emergency stop. On Kalico, send `HEATER_INTERRUPT` from the
-console first: it ends the wait, and the print is marked as failed.
+until you use the emergency stop.
+
+On Kalico, you can try `HEATER_INTERRUPT` in the console first. It ends the
+wait, and the print is normally marked as failed. Don't rely on it to stop the
+macro: after a `TEMPERATURE_WAIT` with `ALLOW_CANCEL`, the macro goes on, so its
+next steps can still move the printer or turn a heater on.
 
 Add `FAST_CANCEL_CHECK` between long steps that can't be interrupted, so a
 cancel takes effect right after them. For example:
@@ -170,8 +173,9 @@ it can run in the middle of it, so make sure that it:
   Unless you set `turn_off_heaters: False`, the heaters have just been turned
   off, so the wait may never end. Pressing Cancel again can't stop it, even if
   it is a `FAST_CANCEL_` command. If you get stuck there, use the emergency
-  stop. On Kalico, `HEATER_INTERRUPT` can end a plain wait there, but the rest
-  of the macro doesn't run.
+  stop. On Kalico, `HEATER_INTERRUPT` can end a plain wait there. The rest of
+  the macro then doesn't run, unless the wait is a `TEMPERATURE_WAIT` with
+  `ALLOW_CANCEL`.
 
 If `CANCEL_PRINT` fails after a cancel in a guarded section, the print still
 stops and the console shows the error, but the rest of the macro doesn't run.

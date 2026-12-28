@@ -156,9 +156,14 @@ class InstallTest(unittest.TestCase):
         self.install()
         self.assertEqual(old.read_text(), "mine")
         old.unlink()
-        old.symlink_to("elsewhere.py")
-        self.install()
-        self.assertTrue(old.is_symlink())
+        # The old installer made only absolute links to cancel_guard.py
+        for target in ("/custom/other.py", "../custom/cancel_guard.py"):
+            for args in ((), ("--uninstall",)):
+                with self.subTest(target=target, args=args):
+                    old.symlink_to(target)
+                    self.assertEqual(self.install(*args).returncode, 0)
+                    self.assertTrue(old.is_symlink())
+                    old.unlink()
 
     def test_klipper_dir_option_selects_the_checkout(self):
         moved = self.klipper.rename(self.home / "other")

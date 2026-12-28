@@ -61,10 +61,10 @@ remove_link() {
 }
 
 # Before its first release the module was called cancel_guard, and this script
-# linked it into extras
+# linked it into extras, always with an absolute target
 remove_old_link() {
     local old_entry="klippy/extras/cancel_guard.py"
-    if [[ "$(readlink "${klipper_dir}/${old_entry}")" = */cancel_guard.py ]]; then
+    if [[ "$(readlink "${klipper_dir}/${old_entry}")" = /*/cancel_guard.py ]]; then
         remove_link "${old_entry}"
     fi
 }
