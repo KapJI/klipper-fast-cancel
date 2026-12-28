@@ -9,7 +9,9 @@ import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ENTRY = "klippy/extras/cancel_guard.py"
+ENTRY = "klippy/extras/fast_cancel.py"
+PLUGIN_ENTRY = "klippy/plugins/fast_cancel.py"
+OLD_ENTRY = "klippy/extras/cancel_guard.py"
 
 
 class InstallTest(unittest.TestCase):
@@ -42,7 +44,7 @@ class InstallTest(unittest.TestCase):
             with self.subTest(run):
                 self.assertEqual(self.install().returncode, 0)
                 self.assertEqual(self.link.resolve(),
-                                 REPO / "cancel_guard.py")
+                                 REPO / "fast_cancel.py")
                 self.assertEqual(self.git("status", "--porcelain"), "")
                 self.assertEqual(self.exclude.read_text(),
                                  "*.orig\n" + ENTRY + "\n")
@@ -85,6 +87,78 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.install().returncode, 1)
         self.install("--uninstall")
         self.assertEqual(self.link.read_text(), "mine")
+
+    def make_kalico(self):
+        plugins = self.klipper / "klippy" / "plugins"
+        plugins.mkdir()
+        (plugins / "__init__.py").touch()
+        return self.klipper / PLUGIN_ENTRY
+
+    def test_kalico_gets_the_link_in_plugins_only(self):
+        # By default it refuses to start if the module is in extras too
+        for before in ("nothing", "a link in extras"):
+            with self.subTest(before):
+                self.setUp()
+                if before != "nothing":
+                    self.install()
+                plugin = self.make_kalico()
+                self.assertEqual(self.install().returncode, 0)
+                self.assertEqual(plugin.resolve(), REPO / "fast_cancel.py")
+                self.assertFalse(os.path.lexists(self.link))
+                self.assertEqual(self.exclude.read_text(),
+                                 "*.orig\n" + PLUGIN_ENTRY + "\n")
+                self.assertEqual(self.install("--uninstall").returncode, 0)
+                self.assertFalse(os.path.lexists(plugin))
+                self.assertEqual(self.exclude.read_text(), "*.orig\n")
+
+    def test_kalico_switched_back_to_klipper_gets_the_link_in_extras(self):
+        plugin = self.make_kalico()
+        self.install()
+        # git removes only its own file, so the folder stays
+        plugin.with_name("__init__.py").unlink()
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.link.resolve(), REPO / "fast_cancel.py")
+        self.assertFalse(os.path.lexists(plugin))
+
+    def test_uninstall_finds_the_link_in_either_folder(self):
+        self.install()
+        self.make_kalico()
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertEqual(self.exclude.read_text(), "*.orig\n")
+
+    def test_kalico_with_a_copy_in_extras_is_refused(self):
+        plugin = self.make_kalico()
+        self.link.write_text("mine")
+        old = self.klipper / OLD_ENTRY
+        old.symlink_to("/gone/klipper-cancel-guard/cancel_guard.py")
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(ENTRY + " exists and is not a link", result.stderr)
+        self.assertFalse(os.path.lexists(plugin))
+        self.assertEqual(self.link.read_text(), "mine")
+        self.assertTrue(old.is_symlink())
+
+    def test_removes_the_link_made_under_the_old_name(self):
+        old = self.klipper / OLD_ENTRY
+        for args in ((), ("--uninstall",)):
+            with self.subTest(args):
+                # Its project folder was renamed or removed since
+                old.symlink_to("/gone/klipper-cancel-guard/cancel_guard.py")
+                self.exclude.write_text(OLD_ENTRY + "\n*.orig\n")
+                self.assertEqual(self.install(*args).returncode, 0)
+                self.assertFalse(os.path.lexists(old))
+                self.assertNotIn(OLD_ENTRY, self.exclude.read_text())
+
+    def test_leaves_other_files_with_the_old_name_alone(self):
+        old = self.klipper / OLD_ENTRY
+        old.write_text("mine")
+        self.install()
+        self.assertEqual(old.read_text(), "mine")
+        old.unlink()
+        old.symlink_to("elsewhere.py")
+        self.install()
+        self.assertTrue(old.is_symlink())
 
     def test_klipper_dir_option_selects_the_checkout(self):
         moved = self.klipper.rename(self.home / "other")

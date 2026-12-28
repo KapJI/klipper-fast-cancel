@@ -1,12 +1,12 @@
-# klipper-cancel-guard
+# klipper-fast-cancel
 
-[![Tests](https://github.com/KapJI/klipper-cancel-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/KapJI/klipper-cancel-guard/actions/workflows/ci.yml)
+[![Tests](https://github.com/KapJI/klipper-fast-cancel/actions/workflows/ci.yml/badge.svg)](https://github.com/KapJI/klipper-fast-cancel/actions/workflows/ci.yml)
 
 Make the slow part of your print start cancellable.
 
 When you press **Cancel** during heating or heat soak, Klipper normally waits
 until your whole start macro finishes (bed heating, chamber wait, homing,
-leveling, meshing, nozzle heating) before it cancels. With cancel-guard:
+leveling, meshing, nozzle heating) before it cancels. With fast-cancel:
 
 - The heaters turn off as soon as you press Cancel.
 - A guarded wait (heating, heat soak) stops within about a second, and your
@@ -14,29 +14,46 @@ leveling, meshing, nozzle heating) before it cancels. With cancel-guard:
 - Steps that can't be interrupted, such as homing or leveling, finish first,
   and the print is cancelled at the next checkpoint.
 
-It works with any front end that cancels through Moonraker, including Fluidd,
-Mainsail and KlipperScreen.
+It works with Klipper and [Kalico](https://github.com/KalicoCrew/kalico), and
+with any front end that cancels through Moonraker, including Fluidd, Mainsail
+and KlipperScreen.
 
 ## Why Klipper waits
 
 Klipper runs a whole G-code macro as one block. A cancel request is queued
 behind it, and `TEMPERATURE_WAIT`, `M109` and `M190` only stop waiting when
-the temperature is reached. No macro can break into that wait.
+the temperature is reached. No macro can break into that wait. Kalico has a
+console command that can, `HEATER_INTERRUPT`, but the print is then marked as
+failed instead of cancelled.
 
-cancel-guard adds cancellable versions of those waits. While your start macro
+fast-cancel adds cancellable versions of those waits. While your start macro
 is inside a *guarded section*, it takes over cancel requests from Moonraker.
 
 ## Requirements
 
-- Klipper with `[virtual_sdcard]` and `[pause_resume]` in your config. Both
-  are standard in Mainsail, Fluidd and KIAUH setups.
+- Klipper v0.12.0 or newer, or Kalico. See [what was tested](#what-was-tested).
+- `[virtual_sdcard]` and `[pause_resume]` in your config. Both are standard in
+  Mainsail, Fluidd and KIAUH setups.
 - Prints started from Klipper's virtual SD card, which is how Moonraker
   starts every print.
 - Python 3.9 or newer in Klipper's environment. Check it with
   `~/klippy-env/bin/python --version`.
-- Klipper v0.12.0 or newer. The cancel handling was tested with v0.12.0,
-  v0.13.0, v0.14.0 and the December 2026 development version, running without
-  printer hardware.
+
+### What was tested
+
+The cancel handling was tested in simulated prints, without printer hardware:
+the real Klipper or Kalico host software ran the prints with simulated heater
+temperatures, and a stand-in for steps such as homing. Cancel requests went
+straight to Klipper's API, where Moonraker sends them. Moonraker and the front
+ends were not part of the runs.
+
+- **Klipper:** v0.12.0, v0.13.0, v0.14.0 and the December 2026 development
+  version.
+- **Kalico:** the December 2026 development version. It gave the same results
+  as that version of Klipper in the same cancel scenarios.
+
+A cancel on a real printer has not been tested yet, so
+[check that it works](#check-that-it-works) on yours.
 
 ## Install
 
@@ -44,19 +61,23 @@ On the printer's host, as the user that runs Klipper:
 
 ```sh
 cd ~
-git clone https://github.com/KapJI/klipper-cancel-guard.git
-cd klipper-cancel-guard
+git clone https://github.com/KapJI/klipper-fast-cancel.git
+cd klipper-fast-cancel
 ./install.sh
 ```
 
-The installer links `cancel_guard.py` into `~/klipper/klippy/extras/` and
-hides the link from Klipper's `git status`, so Klipper updates keep working.
-If Klipper is somewhere else, pass `-k /path/to/klipper`.
+The installer links `fast_cancel.py` into `~/klipper/klippy/extras/`, or into
+`~/klipper/klippy/plugins/` if `~/klipper` is a Kalico checkout. It hides the
+link from `git status`, so Klipper and Kalico updates keep working. If Klipper
+or Kalico is somewhere else, pass `-k /path/to/klipper`.
+
+If you switch that checkout between Klipper and Kalico, run `./install.sh`
+again. It moves the link to the right folder.
 
 Add this to `printer.cfg`:
 
 ```ini
-[cancel_guard]
+[fast_cancel]
 ```
 
 Then restart Klipper:
@@ -65,7 +86,7 @@ Then restart Klipper:
 sudo systemctl restart klipper
 ```
 
-If Klipper reports `[cancel_guard] requires [pause_resume]` or
+If Klipper reports `[fast_cancel] requires [pause_resume]` or
 `requires [virtual_sdcard]`, add that section to your config.
 
 ### Automatic updates with Moonraker
@@ -74,29 +95,29 @@ Add this to `moonraker.conf` so updates show up next to Klipper's in your
 front end:
 
 ```ini
-[update_manager cancel_guard]
+[update_manager fast_cancel]
 type: git_repo
-path: ~/klipper-cancel-guard
-origin: https://github.com/KapJI/klipper-cancel-guard.git
+path: ~/klipper-fast-cancel
+origin: https://github.com/KapJI/klipper-fast-cancel.git
 primary_branch: main
 managed_services: klipper
 is_system_service: False
 ```
 
-An update pulls the new `cancel_guard.py` through the link and restarts
+An update pulls the new `fast_cancel.py` through the link and restarts
 Klipper. Don't update during a print.
 
 ## Guard your start macro
 
-Wrap the slow part of `START_PRINT` in `CANCEL_GUARD_BEGIN` and
-`CANCEL_GUARD_END`, and replace each wait with its cancellable version:
+Wrap the slow part of `START_PRINT` in `FAST_CANCEL_BEGIN` and
+`FAST_CANCEL_END`, and replace each wait with its cancellable version:
 
 | Instead of | Use |
 |---|---|
-| `TEMPERATURE_WAIT SENSOR=... MINIMUM=... MAXIMUM=...` | `CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=... MINIMUM=... MAXIMUM=...` |
-| `M190 S60` | `M140 S60` then `CANCEL_GUARD_WAIT_HEATER HEATER=heater_bed` |
-| `M109 S250` | `M104 S250` then `CANCEL_GUARD_WAIT_HEATER HEATER=extruder` |
-| `G4 P600000` (heat soak) | `CANCEL_GUARD_DWELL SECONDS=600` |
+| `TEMPERATURE_WAIT SENSOR=... MINIMUM=... MAXIMUM=...` | `FAST_CANCEL_WAIT_TEMPERATURE SENSOR=... MINIMUM=... MAXIMUM=...` |
+| `M190 S60` | `M140 S60` then `FAST_CANCEL_WAIT_HEATER HEATER=heater_bed` |
+| `M109 S250` | `M104 S250` then `FAST_CANCEL_WAIT_HEATER HEATER=extruder` |
+| `G4 P600000` (heat soak) | `FAST_CANCEL_DWELL SECONDS=600` |
 
 `HEATER` must be the heater that the command before it set. The examples use
 the first extruder; after `M104 T1 S250`, wait with `HEATER=extruder1`.
@@ -104,9 +125,10 @@ the first extruder; after `M104 T1 S250`, wait with `HEATER=extruder1`.
 **Replace every `M109`, `M190` and `TEMPERATURE_WAIT` in the section**,
 including those in macros that it calls. A cancel turns the heaters off, so a
 plain wait may then never reach its temperature. Klipper stays stuck in it
-until you use the emergency stop.
+until you use the emergency stop. On Kalico, send `HEATER_INTERRUPT` from the
+console first: it ends the wait, and the print is marked as failed.
 
-Add `CANCEL_GUARD_CHECK` between long steps that can't be interrupted, so a
+Add `FAST_CANCEL_CHECK` between long steps that can't be interrupted, so a
 cancel takes effect right after them. For example:
 
 ```ini
@@ -114,19 +136,19 @@ cancel takes effect right after them. For example:
 gcode:
   {% set BED = params.BED_TEMP|default(60)|float %}
   {% set EXTRUDER = params.EXTRUDER_TEMP|default(210)|float %}
-  CANCEL_GUARD_BEGIN
+  FAST_CANCEL_BEGIN
   M140 S{BED}
-  CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=heater_bed MINIMUM={BED}
-  CANCEL_GUARD_DWELL SECONDS=300        # heat soak
+  FAST_CANCEL_WAIT_TEMPERATURE SENSOR=heater_bed MINIMUM={BED}
+  FAST_CANCEL_DWELL SECONDS=300        # heat soak
   G28
-  CANCEL_GUARD_CHECK
+  FAST_CANCEL_CHECK
   QUAD_GANTRY_LEVEL
-  CANCEL_GUARD_CHECK
+  FAST_CANCEL_CHECK
   BED_MESH_CALIBRATE ADAPTIVE=1
-  CANCEL_GUARD_CHECK
+  FAST_CANCEL_CHECK
   M104 S{EXTRUDER}
-  CANCEL_GUARD_WAIT_HEATER HEATER=extruder
-  CANCEL_GUARD_END
+  FAST_CANCEL_WAIT_HEATER HEATER=extruder
+  FAST_CANCEL_END
 ```
 
 Your slicer keeps calling `START_PRINT` as one line; nothing changes there.
@@ -136,7 +158,7 @@ file that started it.
 
 ### Check your `CANCEL_PRINT` macro
 
-Without cancel-guard, `CANCEL_PRINT` runs after the start macro finishes. Now
+Without fast-cancel, `CANCEL_PRINT` runs after the start macro finishes. Now
 it can run in the middle of it, so make sure that it:
 
 - **Works before homing.** If it parks the toolhead, do that only when
@@ -147,8 +169,9 @@ it can run in the middle of it, so make sure that it:
 - **Doesn't wait for something to heat up**, including in macros that it calls.
   Unless you set `turn_off_heaters: False`, the heaters have just been turned
   off, so the wait may never end. Pressing Cancel again can't stop it, even if
-  it is a `CANCEL_GUARD_` command. If you get stuck there, use the emergency
-  stop.
+  it is a `FAST_CANCEL_` command. If you get stuck there, use the emergency
+  stop. On Kalico, `HEATER_INTERRUPT` can end a plain wait there, but the rest
+  of the macro doesn't run.
 
 If `CANCEL_PRINT` fails after a cancel in a guarded section, the print still
 stops and the console shows the error, but the rest of the macro doesn't run.
@@ -161,7 +184,7 @@ that it doesn't turn a heater on.
 
 1. Your front end sends the cancel to Moonraker, and Moonraker forwards it
    to Klipper.
-2. cancel-guard turns off all heaters and prints `Cancel requested: heaters
+2. fast-cancel turns off all heaters and prints `Cancel requested: heaters
    off, stopping at the next guarded step` to the console.
 3. At the next guarded wait (within a second) or checkpoint, it runs your
    `CANCEL_PRINT` macro. The print is marked **cancelled**, as with a normal
@@ -187,13 +210,13 @@ gcode:
 ```
 
 If your `on_error_gcode` is `CANCEL_PRINT`, your cancel macro runs twice: once
-from cancel-guard and once from the error. Make sure it is safe to run twice,
+from fast-cancel and once from the error. Make sure it is safe to run twice,
 or use a separate error macro like the one above.
 
 ## Configuration
 
 ```ini
-[cancel_guard]
+[fast_cancel]
 #turn_off_heaters: True
 #   Turn off all heaters as soon as a cancel is requested in a guarded
 #   section, without waiting for the current step to finish, and again just
@@ -212,17 +235,17 @@ or use a separate error macro like the one above.
 
 | Command | What it does |
 |---|---|
-| `CANCEL_GUARD_BEGIN` | Starts a guarded section. Cancels the print if an earlier cancel is still pending. It must run from a print; from the console it reports that cancels are not guarded. |
-| `CANCEL_GUARD_END` | Ends the section. Cancels the print if a cancel arrived during the last step. |
-| `CANCEL_GUARD_CHECK` | Cancels the print here if a cancel was requested. |
-| `CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=<name> [MINIMUM=<t>] [MAXIMUM=<t>]` | Same as `TEMPERATURE_WAIT`. `SENSOR` is a heater or a sensor. Quote a name with a space: `SENSOR="temperature_sensor chamber"`. |
-| `CANCEL_GUARD_WAIT_HEATER HEATER=<name>` | Waits for a heater to settle at its target, like the wait in `M109` and `M190`. Returns at once if the target is 0. For `[heater_generic chamber]`, use `HEATER=chamber`. |
-| `CANCEL_GUARD_DWELL SECONDS=<s>` | Waits for current moves to finish, then dwells. Use it for heat soak. |
+| `FAST_CANCEL_BEGIN` | Starts a guarded section. Cancels the print if an earlier cancel is still pending. It must run from a print; from the console it reports that cancels are not guarded. |
+| `FAST_CANCEL_END` | Ends the section. Cancels the print if a cancel arrived during the last step. |
+| `FAST_CANCEL_CHECK` | Cancels the print here if a cancel was requested. |
+| `FAST_CANCEL_WAIT_TEMPERATURE SENSOR=<name> [MINIMUM=<t>] [MAXIMUM=<t>]` | Same as `TEMPERATURE_WAIT`. `SENSOR` is a heater or a sensor. Quote a name with a space: `SENSOR="temperature_sensor chamber"`. |
+| `FAST_CANCEL_WAIT_HEATER HEATER=<name>` | Waits for a heater to settle at its target, like the wait in `M109` and `M190`. Returns at once if the target is 0. For `[heater_generic chamber]`, use `HEATER=chamber`. |
+| `FAST_CANCEL_DWELL SECONDS=<s>` | Waits for current moves to finish, then dwells. Use it for heat soak. |
 
-The waits and `CANCEL_GUARD_CHECK` also work outside a guarded section. There
+The waits and `FAST_CANCEL_CHECK` also work outside a guarded section. There
 they behave like the normal commands, and a cancel waits as usual.
 
-Macros can read `printer.cancel_guard`:
+Macros can read `printer.fast_cancel`:
 
 | Field | Meaning |
 |---|---|
@@ -243,10 +266,12 @@ Macros can read `printer.cancel_guard`:
   ignored until your cancel macro finishes. If that macro starts another print,
   a Cancel reaches the new print only once it is loaded. If the new print
   starts anyway, press Cancel again.
+- **On Kalico, `HEATER_INTERRUPT` doesn't stop the `FAST_CANCEL_` waits.** In a
+  guarded section, press Cancel instead.
 - **Pause is not sped up.** A pause waits for the start macro to finish. If
   you also cancel, your `PAUSE` macro can still run after the print is
   cancelled. Make sure that it only moves a homed printer and doesn't turn on a
-  heater. cancel-guard then clears the pause.
+  heater. fast-cancel then clears the pause.
 - **A pause that comes just after the cancel can stay.** This can happen with a
   filament runout sensor, which waits before it pauses. The next print then
   ignores Pause and filament runout. The last print can still show as
@@ -255,19 +280,19 @@ Macros can read `printer.cancel_guard`:
   a print answers Pause with `Print already paused`, run `CLEAR_PAUSE`, then
   press Pause again.
 - **A section ends with the print file line that opened it.** If `START_PRINT`
-  ends without `CANCEL_GUARD_END`, a cancel still pending then stops the print
+  ends without `FAST_CANCEL_END`, a cancel still pending then stops the print
   at the next guarded command. Without one, it is passed to Klipper's normal
   cancel within about half a second, or after the line that is running then.
   A plain `TEMPERATURE_WAIT` in that line can hang, as in a section. A missing
-  `CANCEL_GUARD_END` never stops cancels from working later in the print.
-- **Sections don't nest.** The first `CANCEL_GUARD_END` ends the section, even
+  `FAST_CANCEL_END` never stops cancels from working later in the print.
+- **Sections don't nest.** The first `FAST_CANCEL_END` ends the section, even
   if it is in a macro that `START_PRINT` calls.
 - **It relies on Klipper internals:** how `virtual_sdcard` runs a file, and the
   cancel request and `CLEAR_PAUSE` in `pause_resume`. If one that it needs is
   missing at startup, Klipper stops with the configuration error
-  `[cancel_guard] does not support this Klipper version`. Update cancel-guard,
-  or remove `[cancel_guard]` and the commands from your config. It can't detect
-  other changes, so repeat the check below after you update Klipper.
+  `[fast_cancel] does not support this Klipper version`. Update fast-cancel,
+  or remove `[fast_cancel]` and the commands from your config. It can't detect
+  other changes, so repeat the check below after you update Klipper or Kalico.
 
 ## Check that it works
 
@@ -275,13 +300,13 @@ Add a test macro to `printer.cfg` and restart Klipper. It only heats the bed to
 40 °C and doesn't move anything:
 
 ```ini
-[gcode_macro CANCEL_GUARD_TEST]
+[gcode_macro FAST_CANCEL_TEST]
 gcode:
-  CANCEL_GUARD_BEGIN
+  FAST_CANCEL_BEGIN
   M140 S40
-  CANCEL_GUARD_WAIT_TEMPERATURE SENSOR=heater_bed MINIMUM=40
-  CANCEL_GUARD_DWELL SECONDS=300
-  CANCEL_GUARD_END
+  FAST_CANCEL_WAIT_TEMPERATURE SENSOR=heater_bed MINIMUM=40
+  FAST_CANCEL_DWELL SECONDS=300
+  FAST_CANCEL_END
   M140 S0
 ```
 
@@ -290,7 +315,7 @@ it with the bed empty. The comment matters: Klipper skips the last line of a
 file that doesn't end with a line break.
 
 ```gcode
-CANCEL_GUARD_TEST
+FAST_CANCEL_TEST
 ; end of test
 ```
 
@@ -300,7 +325,7 @@ should show `Cancel requested` and then `Print cancelled`, and the job should
 be marked cancelled. Your `CANCEL_PRINT` macro runs too, so it may park the
 toolhead if the printer is homed.
 
-If that doesn't happen, the guard isn't working. The macro turns the bed off
+If that doesn't happen, fast-cancel isn't working. The macro turns the bed off
 at the end of the dwell, but only if no cancel stops it. To turn the bed off
 sooner, use the emergency stop.
 
@@ -311,12 +336,12 @@ yourself. Then remove the test macro.
 ## Uninstall
 
 ```sh
-cd ~/klipper-cancel-guard
+cd ~/klipper-fast-cancel
 ./install.sh --uninstall
 ```
 
-Remove `[cancel_guard]`, the `CANCEL_GUARD_*` commands and the
-`[update_manager cancel_guard]` section, then restart Klipper.
+Remove `[fast_cancel]`, the `FAST_CANCEL_*` commands and the
+`[update_manager fast_cancel]` section, then restart Klipper.
 
 ## Development
 

@@ -25,11 +25,11 @@ uv run --no-project --python 3.9 python -m unittest discover -s tests
 
 ## Write a change
 
-- `cancel_guard.py` runs inside Klipper. Use only the standard library, keep it
+- `fast_cancel.py` runs inside Klipper. Use only the standard library, keep it
   compatible with Python 3.9, and wait only through Klipper's reactor.
 - Follow the style of Klipper's own extras. There is no automatic formatter.
 - Add a test that fails without your change. The fakes in
-  `tests/test_cancel_guard.py` simulate time, so waits finish at once.
+  `tests/test_fast_cancel.py` simulate time, so waits finish at once.
 - Renaming a command or option, or changing a default, breaks people's
   macros. Say so in the pull request and in `CHANGELOG.md`.
 
@@ -37,4 +37,4 @@ uv run --no-project --python 3.9 python -m unittest discover -s tests
 
 Contributions are distributed under the [GNU GPLv3](LICENSE), like the rest of
 the project. Start each new source file with the same license note as
-`cancel_guard.py`.
+`fast_cancel.py`.

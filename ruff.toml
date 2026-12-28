@@ -1,4 +1,4 @@
-# Oldest Python that cancel_guard.py supports; newer syntax is an error
+# Oldest Python that fast_cancel.py supports; newer syntax is an error
 target-version = "py39"
 line-length = 79
 
