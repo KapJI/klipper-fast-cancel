@@ -1,0 +1,13 @@
+# Oldest Python that cancel_guard.py supports; newer syntax is an error
+target-version = "py39"
+line-length = 79
+
+[lint]
+select = [
+  "E", # pycodestyle errors
+  "W", # pycodestyle warnings
+  "F", # pyflakes
+  "B", # flake8-bugbear
+  "BLE", # blind except without logging the traceback
+  "PIE", # flake8-pie
+]
