@@ -1,0 +1,2 @@
+# Git fills in $Id$ at checkout, so klippy.log shows which version runs
+fast_cancel.py ident

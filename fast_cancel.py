@@ -13,6 +13,127 @@
 # about a second.
 import logging
 
+# Klipper ships no type hints. These describe only the parts used here, for
+# the type checker: Python skips the block and imports nothing from it. Hints
+# that use these names or "|" are in quotes: Python 3.9 evaluates the hints on
+# functions and class attributes when it loads the module, and would fail.
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from contextlib import AbstractContextManager
+    from typing import Literal, Protocol, overload
+
+    CancelHandler = Callable[[object], object]
+
+    class Reactor(Protocol):
+        NOW: float
+        NEVER: float
+
+        def monotonic(self) -> float: ...
+        def pause(self, waketime: float) -> float: ...
+        def register_timer(
+            self, callback: Callable[[float], float], waketime: float
+        ) -> object: ...
+        def unregister_timer(self, timer_handler: object) -> None: ...
+        def register_callback(
+            self, callback: Callable[[float], None]
+        ) -> object: ...
+
+    class GCodeCommand(Protocol):
+        error: type[Exception]
+
+        def get(self, name: str) -> str: ...
+        def get_float(
+            self,
+            name: str,
+            default: float = ...,
+            minval: "float | None" = ...,
+            *,
+            above: "float | None" = ...,
+        ) -> float: ...
+        def respond_info(self, msg: str) -> None: ...
+
+    class GCode(Protocol):
+        def register_command(
+            self,
+            cmd: str,
+            func: Callable[[GCodeCommand], None],
+            *,
+            desc: str,
+        ) -> object: ...
+        def run_script_from_command(self, script: str) -> None: ...
+        def get_mutex(self) -> AbstractContextManager[object, None]: ...
+        def respond_info(self, msg: str) -> None: ...
+
+    class Template(Protocol):
+        def render(self) -> str: ...
+
+    class GCodeMacro(Protocol):
+        def load_template(
+            self, config: "Config", option: str, default: str
+        ) -> Template: ...
+
+    class Heater(Protocol):
+        def get_temp(self, eventtime: float) -> tuple[float, float]: ...
+        def check_busy(self, eventtime: float) -> bool: ...
+
+    class Heaters(Protocol):
+        def lookup_heater(self, heater_name: str) -> Heater: ...
+        def turn_off_all_heaters(self) -> None: ...
+
+    class Toolhead(Protocol):
+        def get_last_move_time(self) -> float: ...
+        def wait_moves(self) -> None: ...
+
+    class VirtualSD(Protocol):
+        current_file: "object | None"
+        file_position: int
+        cmd_from_sd: bool
+
+        def do_cancel(self) -> None: ...
+
+    class Printer(Protocol):
+        config_error: type[Exception]
+
+        def get_reactor(self) -> Reactor: ...
+        def get_start_args(self) -> dict[str, object]: ...
+        def is_shutdown(self) -> bool: ...
+        def register_event_handler(
+            self, event: str, callback: Callable[[], None]
+        ) -> None: ...
+        def set_rollover_info(self, name: str, info: str) -> None: ...
+        @overload
+        def load_object(
+            self, config: "Config", section: Literal["gcode_macro"]
+        ) -> GCodeMacro: ...
+        @overload
+        def load_object(
+            self, config: "Config", section: Literal["heaters"]
+        ) -> Heaters: ...
+        @overload
+        def lookup_object(self, name: Literal["gcode"]) -> GCode: ...
+        @overload
+        def lookup_object(self, name: Literal["toolhead"]) -> Toolhead: ...
+        @overload
+        def lookup_object(self, name: Literal["webhooks"]) -> object: ...
+        @overload
+        def lookup_object(
+            self, name: Literal["virtual_sdcard"], default: None
+        ) -> "VirtualSD | None": ...
+        @overload
+        def lookup_object(
+            self, name: str, default: None
+        ) -> "object | None": ...
+
+    class Config(Protocol):
+        def get_printer(self) -> Printer: ...
+        def getboolean(self, option: str, default: bool) -> bool: ...
+
+
+# When git checks this file out, it writes the ID of its content here, see
+# .gitattributes. Local edits do not change it, even once they are committed.
+VERSION = "$Id$"
+
 CANCEL_ENDPOINT = "pause_resume/cancel"
 # Klipper's own temperature waits poll once a second
 POLL_INTERVAL = 1.0
@@ -24,77 +145,112 @@ VSD_ATTRS = ("current_file", "file_position", "cmd_from_sd", "do_cancel")
 
 
 class FastCancel:
-    def __init__(self, config):
+    # Set when Klipper connects, before any command or cancel can arrive
+    toolhead: "Toolhead"
+    v_sd: "VirtualSD"
+    orig_cancel: "CancelHandler"
+    clear_pause: "Callable[[None], object]"
+
+    def __init__(self, config: "Config") -> None:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
         gcode_macro = self.printer.load_object(config, "gcode_macro")
         self.cancel_template = gcode_macro.load_template(
-            config, "cancel_gcode", "CANCEL_PRINT")
+            config, "cancel_gcode", "CANCEL_PRINT"
+        )
         self.turn_off_heaters = config.getboolean("turn_off_heaters", True)
         self.heaters = self.printer.load_object(config, "heaters")
-        self.v_sd = self.toolhead = None
-        self.orig_cancel = self.clear_pause = None
         # The SD file and position of the line that ran FAST_CANCEL_BEGIN.
         # The section is active only while that same line is still running.
-        self.section = None
+        self.section: "tuple[object, int] | None" = None
         self.cancel_requested = False
         self.in_cancel_gcode = False
-        self.fallback_timer = None
-        self.printer.register_event_handler("klippy:connect",
-                                            self._handle_connect)
-        self.printer.register_event_handler("virtual_sdcard:reset_file",
-                                            self._handle_reset_file)
-        for cmd in ("BEGIN", "END", "CHECK", "WAIT_TEMPERATURE",
-                    "WAIT_HEATER", "DWELL"):
+        self.fallback_timer: "object | None" = None
+        # Klipper repeats this line in each new klippy.log
+        self.printer.set_rollover_info(
+            "fast_cancel", "fast_cancel: module version %s" % (VERSION,)
+        )
+        self.printer.register_event_handler(
+            "klippy:connect", self._handle_connect
+        )
+        self.printer.register_event_handler(
+            "virtual_sdcard:reset_file", self._handle_reset_file
+        )
+        for cmd in (
+            "BEGIN",
+            "END",
+            "CHECK",
+            "WAIT_TEMPERATURE",
+            "WAIT_HEATER",
+            "DWELL",
+        ):
             name = "FAST_CANCEL_" + cmd
             self.gcode.register_command(
-                name, getattr(self, "cmd_" + name),
-                desc=getattr(self, "cmd_%s_help" % (name,)))
+                name,
+                getattr(self, "cmd_" + name),
+                desc=getattr(self, "cmd_%s_help" % (name,)),
+            )
 
-    def _handle_connect(self):
+    def _handle_connect(self) -> None:
         self.toolhead = self.printer.lookup_object("toolhead")
-        self.v_sd = self.printer.lookup_object("virtual_sdcard", None)
-        if self.v_sd is None:
+        v_sd = self.printer.lookup_object("virtual_sdcard", None)
+        if v_sd is None:
             raise self.printer.config_error(
-                "[fast_cancel] requires [virtual_sdcard]")
+                "[fast_cancel] requires [virtual_sdcard]"
+            )
         pause_resume = self.printer.lookup_object("pause_resume", None)
         if pause_resume is None:
             raise self.printer.config_error(
-                "[fast_cancel] requires [pause_resume]")
-        self.clear_pause = getattr(pause_resume, "cmd_CLEAR_PAUSE", None)
-        missing = [a for a in VSD_ATTRS if not hasattr(self.v_sd, a)]
+                "[fast_cancel] requires [pause_resume]"
+            )
+        clear_pause: "Callable[[None], object] | None" = getattr(
+            pause_resume, "cmd_CLEAR_PAUSE", None
+        )
+        missing = [a for a in VSD_ATTRS if not hasattr(v_sd, a)]
         webhooks = self.printer.lookup_object("webhooks")
-        endpoints = getattr(webhooks, "_endpoints", None)
-        if (missing or self.clear_pause is None
-                or not isinstance(endpoints, dict)
-                or CANCEL_ENDPOINT not in endpoints):
+        endpoints: "dict[str, CancelHandler] | None" = getattr(
+            webhooks, "_endpoints", None
+        )
+        if (
+            missing
+            or clear_pause is None
+            or not isinstance(endpoints, dict)
+            or CANCEL_ENDPOINT not in endpoints
+        ):
             raise self.printer.config_error(
                 "[fast_cancel] does not support this Klipper version"
                 " (virtual_sdcard, pause_resume or webhooks internals"
                 " changed). Update klipper-fast-cancel, or remove"
-                " [fast_cancel].")
+                " [fast_cancel]."
+            )
+        self.v_sd = v_sd
+        self.clear_pause = clear_pause
         self.orig_cancel = endpoints[CANCEL_ENDPOINT]
         endpoints[CANCEL_ENDPOINT] = self._handle_cancel_request
 
     # Guarded section tracking
-    def _current_line(self):
+    def _current_line(self) -> "tuple[object, int] | None":
         v_sd = self.v_sd
-        if v_sd is None or not v_sd.cmd_from_sd or v_sd.current_file is None:
+        if not v_sd.cmd_from_sd or v_sd.current_file is None:
             return None
         return (v_sd.current_file, v_sd.file_position)
 
-    def _section_active(self):
+    def _section_active(self) -> bool:
         if self.section is None:
             return False
         line = self._current_line()
-        return (line is not None and line[0] is self.section[0]
-                and line[1] == self.section[1])
+        return (
+            line is not None
+            and line[0] is self.section[0]
+            and line[1] == self.section[1]
+        )
 
     # Cancel requests from Moonraker (Fluidd, Mainsail, KlipperScreen, ...)
-    def _handle_cancel_request(self, web_request):
-        if self.cancel_requested or (self.in_cancel_gcode
-                                     and self.v_sd.current_file is None):
+    def _handle_cancel_request(self, web_request: object) -> object:
+        if self.cancel_requested or (
+            self.in_cancel_gcode and self.v_sd.current_file is None
+        ):
             # Already being handled; CANCEL_PRINT must not run twice. If the
             # cancel macro has started another print, the click is for that.
             return
@@ -106,14 +262,17 @@ class FastCancel:
             self.heaters.turn_off_all_heaters()
             self.gcode.respond_info(
                 "Cancel requested: heaters off, stopping at the next"
-                " guarded step")
+                " guarded step"
+            )
         else:
             self.gcode.respond_info(
-                "Cancel requested: stopping at the next guarded step")
+                "Cancel requested: stopping at the next guarded step"
+            )
         self.fallback_timer = self.reactor.register_timer(
-            self._check_fallback, self.reactor.NOW)
+            self._check_fallback, self.reactor.NOW
+        )
 
-    def _check_fallback(self, eventtime):
+    def _check_fallback(self, eventtime: float) -> float:
         # The section ended (no FAST_CANCEL_END, or the macro failed) before
         # anything consumed the request: hand it to Klipper's normal cancel.
         if self._section_active():
@@ -123,7 +282,7 @@ class FastCancel:
         self.reactor.register_callback(self._run_klipper_cancel)
         return self.reactor.NEVER
 
-    def _run_klipper_cancel(self, eventtime):
+    def _run_klipper_cancel(self, eventtime: float) -> None:
         # Same as Klipper's handler, which also waits for the running line.
         # The web request was already answered, so there is nobody to report an
         # error to. Klipper shuts down if one escapes a reactor callback.
@@ -135,7 +294,7 @@ class FastCancel:
         except Exception:
             logging.exception("fast_cancel: Klipper's cancel failed")
 
-    def _cancel_print_or_stop(self):
+    def _cancel_print_or_stop(self) -> None:
         this_file = self.v_sd.current_file
         try:
             self._run_cancel(lambda: "CANCEL_PRINT")
@@ -146,7 +305,9 @@ class FastCancel:
                 self.v_sd.do_cancel()
             raise
 
-    def _run_cancel(self, render, ended_file=None):
+    def _run_cancel(
+        self, render: "Callable[[], str]", ended_file: "object | None" = None
+    ) -> None:
         this_file = self.v_sd.current_file
         try:
             if self.turn_off_heaters:
@@ -156,16 +317,19 @@ class FastCancel:
             self.gcode.run_script_from_command(render())
         except Exception:
             # The macro may have turned one on before it failed
-            if (self.turn_off_heaters
-                    and self.v_sd.current_file in (None, this_file)):
+            if self.turn_off_heaters and self.v_sd.current_file in (
+                None,
+                this_file,
+            ):
                 self.heaters.turn_off_all_heaters()
             raise
         finally:
             self.cancel_requested = self.in_cancel_gcode = False
             self.reactor.register_callback(
-                lambda eventtime: self._clear_late_pause(ended_file))
+                lambda eventtime: self._clear_late_pause(ended_file)
+            )
 
-    def _clear_late_pause(self, ended_file):
+    def _clear_late_pause(self, ended_file: "object | None") -> None:
         # The mutex is first come, first served, so each PAUSE that waited for
         # the cancel has run by now. It left Klipper paused without a print,
         # and Klipper would ignore pauses in the next one.
@@ -177,7 +341,7 @@ class FastCancel:
         except Exception:
             logging.exception("fast_cancel: clearing the pause failed")
 
-    def _handle_reset_file(self):
+    def _handle_reset_file(self) -> None:
         # The print is gone, so its cancel must not reach the next one
         if self.cancel_requested and self.turn_off_heaters:
             self.heaters.turn_off_all_heaters()
@@ -185,16 +349,19 @@ class FastCancel:
         self.cancel_requested = False
         self._stop_fallback()
 
-    def _stop_fallback(self):
+    def _stop_fallback(self) -> None:
         if self.fallback_timer is not None:
             self.reactor.unregister_timer(self.fallback_timer)
             self.fallback_timer = None
 
-    def _check(self, gcmd):
+    def _check(self, gcmd: "GCodeCommand") -> None:
         # A cancel left over from an earlier line's section counts too: that
         # print is still running, and its heaters are off
-        if (not self.cancel_requested or self.in_cancel_gcode
-                or self._current_line() is None):
+        if (
+            not self.cancel_requested
+            or self.in_cancel_gcode
+            or self._current_line() is None
+        ):
             return
         self.section = None
         self._stop_fallback()
@@ -205,7 +372,12 @@ class FastCancel:
         # Abort the rest of the macro that opened the section
         raise gcmd.error("Print cancelled")
 
-    def _wait(self, gcmd, is_done, deadline=None):
+    def _wait(
+        self,
+        gcmd: "GCodeCommand",
+        is_done: "Callable[[float], bool]",
+        deadline: "float | None" = None,
+    ) -> None:
         if self.printer.get_start_args().get("debugoutput") is not None:
             return
         eventtime = self.reactor.monotonic()
@@ -220,7 +392,7 @@ class FastCancel:
                 waketime = min(waketime, deadline)
             eventtime = self.reactor.pause(waketime)
 
-    def _lookup_heater(self, gcmd, name):
+    def _lookup_heater(self, gcmd: "GCodeCommand", name: str) -> "Heater":
         try:
             return self.heaters.lookup_heater(name)
         except self.printer.config_error:
@@ -228,14 +400,16 @@ class FastCancel:
 
     # G-Code commands
     cmd_FAST_CANCEL_BEGIN_help = (
-        "Start a section of a print macro that a cancel can interrupt")
+        "Start a section of a print macro that a cancel can interrupt"
+    )
 
-    def cmd_FAST_CANCEL_BEGIN(self, gcmd):
+    def cmd_FAST_CANCEL_BEGIN(self, gcmd: "GCodeCommand") -> None:
         line = self._current_line()
         if line is None:
             gcmd.respond_info(
                 "FAST_CANCEL_BEGIN: not running from a virtual_sdcard"
-                " print, cancels are not guarded")
+                " print, cancels are not guarded"
+            )
             return
         self.section = line
         # A cancel from an earlier section may still be pending
@@ -243,63 +417,73 @@ class FastCancel:
 
     cmd_FAST_CANCEL_END_help = "End the guarded section"
 
-    def cmd_FAST_CANCEL_END(self, gcmd):
+    def cmd_FAST_CANCEL_END(self, gcmd: "GCodeCommand") -> None:
         self._check(gcmd)
         self.section = None
 
     cmd_FAST_CANCEL_CHECK_help = (
-        "Stop here if a cancel was requested in the guarded section")
+        "Stop here if a cancel was requested in the guarded section"
+    )
 
-    def cmd_FAST_CANCEL_CHECK(self, gcmd):
+    def cmd_FAST_CANCEL_CHECK(self, gcmd: "GCodeCommand") -> None:
         self._check(gcmd)
 
-    cmd_FAST_CANCEL_WAIT_TEMPERATURE_help = (
-        "Cancellable TEMPERATURE_WAIT")
+    cmd_FAST_CANCEL_WAIT_TEMPERATURE_help = "Cancellable TEMPERATURE_WAIT"
 
-    def cmd_FAST_CANCEL_WAIT_TEMPERATURE(self, gcmd):
+    def cmd_FAST_CANCEL_WAIT_TEMPERATURE(self, gcmd: "GCodeCommand") -> None:
         sensor_name = gcmd.get("SENSOR")
         min_temp = gcmd.get_float("MINIMUM", float("-inf"))
         max_temp = gcmd.get_float("MAXIMUM", float("inf"), above=min_temp)
         if min_temp == float("-inf") and max_temp == float("inf"):
-            raise gcmd.error("Error on 'FAST_CANCEL_WAIT_TEMPERATURE':"
-                             " missing MINIMUM or MAXIMUM.")
+            raise gcmd.error(
+                "Error on 'FAST_CANCEL_WAIT_TEMPERATURE':"
+                " missing MINIMUM or MAXIMUM."
+            )
         try:
             sensor = self.heaters.lookup_heater(sensor_name)
         except self.printer.config_error:
             sensor = self.printer.lookup_object(sensor_name, None)
-        if sensor is None or not hasattr(sensor, "get_temp"):
+        get_temp: "Callable[[float], tuple[float, float]] | None" = getattr(
+            sensor, "get_temp", None
+        )
+        if get_temp is None:
             raise gcmd.error("Unknown sensor '%s'" % (sensor_name,))
 
-        def is_done(eventtime):
-            temp = sensor.get_temp(eventtime)[0]
+        def is_done(eventtime: float) -> bool:
+            temp = get_temp(eventtime)[0]
             return min_temp <= temp <= max_temp
+
         self._wait(gcmd, is_done)
 
     cmd_FAST_CANCEL_WAIT_HEATER_help = (
         "Cancellable wait for a heater to settle at its target, like the"
-        " wait in M109/M190")
+        " wait in M109/M190"
+    )
 
-    def cmd_FAST_CANCEL_WAIT_HEATER(self, gcmd):
+    def cmd_FAST_CANCEL_WAIT_HEATER(self, gcmd: "GCodeCommand") -> None:
         heater = self._lookup_heater(gcmd, gcmd.get("HEATER"))
 
-        def is_done(eventtime):
+        def is_done(eventtime: float) -> bool:
             # M109/M190 skip a target of 0; waiting for it would never end
-            return (heater.get_temp(eventtime)[1] == 0.
-                    or not heater.check_busy(eventtime))
+            target = heater.get_temp(eventtime)[1]
+            return target == 0.0 or not heater.check_busy(eventtime)
+
         self._wait(gcmd, is_done)
 
     cmd_FAST_CANCEL_DWELL_help = "Cancellable dwell (G4) in seconds"
 
-    def cmd_FAST_CANCEL_DWELL(self, gcmd):
-        seconds = gcmd.get_float("SECONDS", minval=0.)
+    def cmd_FAST_CANCEL_DWELL(self, gcmd: "GCodeCommand") -> None:
+        seconds = gcmd.get_float("SECONDS", minval=0.0)
         self.toolhead.wait_moves()
         end = self.reactor.monotonic() + seconds
         self._wait(gcmd, lambda eventtime: eventtime >= end, deadline=end)
 
-    def get_status(self, eventtime):
-        return {"active": self._section_active(),
-                "cancel_requested": self.cancel_requested}
+    def get_status(self, eventtime: float) -> dict[str, bool]:
+        return {
+            "active": self._section_active(),
+            "cancel_requested": self.cancel_requested,
+        }
 
 
-def load_config(config):
+def load_config(config: "Config") -> FastCancel:
     return FastCancel(config)
