@@ -355,7 +355,7 @@ class LoadTest(unittest.TestCase):
         # In a new process, because this one has already loaded the module and
         # everything unittest needs. CI runs this on Python 3.9 too.
         script = (
-            "import __future__, logging, sys; before = set(sys.modules);"
+            "import logging, sys; before = set(sys.modules);"
             " import fast_cancel; print(*set(sys.modules) - before)"
         )
         loaded = subprocess.run(

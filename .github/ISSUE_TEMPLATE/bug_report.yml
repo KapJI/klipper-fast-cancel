@@ -6,6 +6,8 @@ body:
     attributes:
       value: |
         This report is public. Remove passwords, tokens and anything else private from your config and log.
+
+        If `install.sh` failed, put the command you ran and its full output under "What happened?". Write N/A in any field you can't fill in yet.
   - type: textarea
     id: problem
     attributes:
