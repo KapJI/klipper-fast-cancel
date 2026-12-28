@@ -2,7 +2,7 @@
 
 Bug reports and pull requests are welcome. For a bug, fill in the
 [bug report form](https://github.com/KapJI/klipper-fast-cancel/issues/new?template=bug_report.yml).
-It asks for your version, your config and lines from `klippy.log`.
+It asks for your version, your config and `klippy.log`.
 
 ## Run the checks
 

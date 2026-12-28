@@ -370,12 +370,15 @@ class LoadTest(unittest.TestCase):
 
 class StartupTest(unittest.TestCase):
     def test_logs_which_committed_module_git_checked_out(self):
+        # A git hook or `git rebase --exec` points GIT_* at the real repository
+        env = {k: v for k, v in os.environ.items() if k[:4] != "GIT_"}
         with tempfile.TemporaryDirectory() as checkout:
 
             def git(*args):
                 return subprocess.run(
                     ("git",) + args,
                     cwd=checkout,
+                    env=env,
                     check=True,
                     stdout=subprocess.PIPE,
                     text=True,
@@ -393,6 +396,12 @@ class StartupTest(unittest.TestCase):
             blob = git("rev-parse", ":fast_cancel.py")
         self.assertEqual(
             printer.log, ["fast_cancel: module version $Id: %s $" % (blob,)]
+        )
+
+    def test_reports_status_before_klipper_connects(self):
+        guard = fast_cancel.load_config(FakeConfig(FakePrinter()))
+        self.assertEqual(
+            guard.get_status(0.0), {"active": False, "cancel_requested": False}
         )
 
     def test_wraps_klippers_cancel_endpoint(self):

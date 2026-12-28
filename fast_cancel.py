@@ -73,10 +73,8 @@ if TYPE_CHECKING:
             self, config: Config, option: str, default: str
         ) -> Template: ...
 
-    class Sensor(Protocol):
+    class Heater(Protocol):
         def get_temp(self, eventtime: float) -> tuple[float, float]: ...
-
-    class Heater(Sensor, Protocol):
         def check_busy(self, eventtime: float) -> bool: ...
 
     class Heaters(Protocol):
@@ -439,7 +437,6 @@ class FastCancel:
                 "Error on 'FAST_CANCEL_WAIT_TEMPERATURE':"
                 " missing MINIMUM or MAXIMUM."
             )
-        sensor: object | None
         try:
             sensor = self.heaters.lookup_heater(sensor_name)
         except self.printer.config_error:
