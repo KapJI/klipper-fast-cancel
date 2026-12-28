@@ -7,12 +7,15 @@ deliver a cancel request in the middle of a wait and see when the wait ends.
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
 
+import functools
 import os
+import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir))
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
+sys.path.insert(0, REPO)
 
 import fast_cancel  # noqa: E402
 
@@ -340,6 +343,24 @@ def reset_file(printer, next_file=None):
     printer.vsd.current_file = next_file
 
 
+class LoadTest(unittest.TestCase):
+    def test_loads_without_importing_the_type_hints(self):
+        # In a new process, because this one has already loaded the module and
+        # everything unittest needs. CI runs this on Python 3.9 too.
+        script = (
+            "import __future__, logging, sys; before = set(sys.modules);"
+            " import fast_cancel; print(*set(sys.modules) - before)"
+        )
+        loaded = subprocess.run(
+            [sys.executable, "-S", "-c", script],
+            cwd=REPO,
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        ).stdout.split()
+        self.assertEqual(loaded, ["fast_cancel"])
+
+
 class StartupTest(unittest.TestCase):
     def test_wraps_klippers_cancel_endpoint(self):
         printer, guard = make_guard()
@@ -602,8 +623,8 @@ class CancelRoutingTest(unittest.TestCase):
                     self.assertEqual(printer.reactor.timers, [])
                     printer.gcode.run("FAST_CANCEL_BEGIN")
                 else:
-                    printer.gcode.mutex.rest_of_line = lambda printer=printer: (
-                        reset_file(printer, object())
+                    printer.gcode.mutex.rest_of_line = functools.partial(
+                        reset_file, printer, object()
                     )
                 run_fallback(printer)
                 self.assertEqual(printer.gcode.scripts, [])

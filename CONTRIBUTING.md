@@ -14,8 +14,10 @@ uvx prek run --all-files
 ```
 
 The tests use only the Python standard library and need no printer. The last
-command needs [uv](https://docs.astral.sh/uv/). It downloads the linters and
-runs the same checks as CI, including `shellcheck`.
+command needs [uv](https://docs.astral.sh/uv/). It downloads the linters, the
+formatter and the type checker, and runs the same checks as CI, including
+`shellcheck`. It fails when it reformats a file: review the change, then run it
+again.
 
 CI also runs the tests on several Python versions. To try the oldest one:
 
@@ -27,7 +29,10 @@ uv run --no-project --python 3.9 python -m unittest discover -s tests
 
 - `fast_cancel.py` runs inside Klipper. Use only the standard library, keep it
   compatible with Python 3.9, and wait only through Klipper's reactor.
-- Follow the style of Klipper's own extras. There is no automatic formatter.
+- Give new code in `fast_cancel.py` type hints. Klipper has none, so if you use
+  another part of Klipper, describe it in the `if TYPE_CHECKING:` block. Imports
+  that only the hints need go there too. Fix what the type checker reports
+  instead of adding an ignore comment.
 - Add a test that fails without your change. The fakes in
   `tests/test_fast_cancel.py` simulate time, so waits finish at once.
 - Renaming a command or option, or changing a default, breaks people's
