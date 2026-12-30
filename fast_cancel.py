@@ -57,8 +57,8 @@ if TYPE_CHECKING:
         ) -> "Callable[[GCodeCommand], None] | None": ...
 
         _process_commands: Process
-        run_script: Callable[[str], None]
 
+        def run_script(self, script: str) -> None: ...
         def run_script_from_command(self, script: str) -> None: ...
         def get_mutex(self) -> AbstractContextManager[object, None]: ...
         def respond_info(self, msg: str) -> None: ...
@@ -73,6 +73,7 @@ if TYPE_CHECKING:
 
     class VirtualSD(Protocol):
         current_file: "object | None"
+        gcode: object
         cmd_from_sd: bool
         must_pause_work: bool
 
@@ -142,11 +143,33 @@ REPLACED = {
     "BEGIN": "nothing: delete this line",
     "END": "nothing: delete this line",
     "CHECK": "nothing: delete this line",
-    "WAIT_TEMPERATURE": "TEMPERATURE_WAIT with the same parameters",
+    "WAIT_TEMPERATURE": "TEMPERATURE_WAIT, with the full config section name"
+    ' in quotes: SENSOR="heater_generic chamber"',
     "WAIT_HEATER": "M109 S<temperature>, M190 S<temperature> or"
     " TEMPERATURE_WAIT",
     "DWELL": "G4 P<milliseconds>",
 }
+
+
+# A script from the print file reader, and its lines. Klipper splits a script
+# once it has the lock, so the lines still show whose they are after that wait
+class FileLines(list[str]):
+    pass
+
+
+class FileScript(str):
+    def split(self, *args: "Any", **kw: "Any") -> FileLines:
+        return FileLines(super().split(*args, **kw))
+
+
+# What the reader uses as Klipper's G-code object: only its scripts come here
+class ReaderGCode:
+    def __init__(self, gcode: "GCode", run_script: "Process") -> None:
+        self.gcode = gcode
+        self.run_script = run_script
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.gcode, name)
 
 
 class FastCancel:
@@ -224,6 +247,7 @@ class FastCancel:
                         "current_file",
                         "cmd_from_sd",
                         "do_cancel",
+                        "gcode",
                         "is_active",
                         "must_pause_work",
                     ),
@@ -241,8 +265,7 @@ class FastCancel:
         ep["pause_resume/cancel"] = self._handle_cancel
         self.orig_process = self.gcode._process_commands
         self.gcode._process_commands = self._process_commands
-        self.orig_run_script = self.gcode.run_script
-        self.gcode.run_script = self._run_script
+        v_sd.gcode = ReaderGCode(self.gcode, self._run_file_script)
         self.orig_get_temp = self.heaters._get_temp
         self.heaters._get_temp = self._get_temp
         macros: "dict[str, Macro]" = {
@@ -287,7 +310,7 @@ class FastCancel:
         self, commands: "Iterable[str]", *args: "Any", **kw: "Any"
     ) -> None:
         context = kw.get("context", args[1] if len(args) > 1 else None)
-        first = self.line is None and self.v_sd.cmd_from_sd
+        first = isinstance(commands, FileLines)
         if not first and not self._ours(context):
             return self.orig_process(commands, *args, **kw)
         saved = self.body_ok
@@ -311,10 +334,9 @@ class FastCancel:
     # After a click, the reader of the print file waits here for its cancel.
     # Until CANCEL_PRINT stops it, it looks as if it waited for the lock
     # between two lines, and it cannot reach the end of the file
-    def _run_script(self, script: str) -> None:
-        reader = self.line is None and self.v_sd.cmd_from_sd
-        self.orig_run_script(script)
-        if reader and self._cancelled():
+    def _run_file_script(self, script: str) -> None:
+        self.gcode.run_script(FileScript(script))
+        if self._cancelled():
             # Or CANCEL_PRINT does not wait for the reader
             self.v_sd.cmd_from_sd = False
             while self._cancelled() and not self.v_sd.must_pause_work:

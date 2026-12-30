@@ -317,22 +317,30 @@ class FakeVirtualSD:
     def work(self):
         self.state = "printing"
         while self.lines and not self.must_pause_work:
-            if self.gcode.mutex.locked:
+            if self.gcode.get_mutex().locked:
                 self.reactor.pause(self.reactor.now + 0.05)
                 continue
             self.cmd_from_sd = True
             try:
                 self.gcode.run_script(self.lines.pop(0))
             except GCodeError:
-                self.gcode.run_script("ON_ERROR")
-                self.state, self.must_pause_work = "error", True
+                with contextlib.suppress(GCodeError):
+                    self.gcode.run_script("ON_ERROR")
+                self.finish("error")
+                break
             self.cmd_from_sd = False
-        if not self.must_pause_work:
-            self.current_file, self.state = None, "complete"
-        self.working = False
+        else:
+            if not self.must_pause_work:
+                self.current_file = None
+                self.finish("complete")
+        self.working = self.cmd_from_sd = False
+
+    def finish(self, state):  # a later one does not replace it
+        if self.state == "printing":
+            self.state = state
 
     def do_pause(self):
-        self.must_pause_work = True
+        self.must_pause_work = self.must_pause_work or self.working
         while self.working and not self.cmd_from_sd:
             self.reactor.pause(self.reactor.now + 0.001)
 
@@ -345,7 +353,8 @@ class FakeVirtualSD:
     def do_cancel(self):
         if self.current_file is not None:
             self.do_pause()
-            self.current_file, self.state = None, "cancelled"
+            self.current_file = None
+            self.finish("cancelled")
 
     def reset_file(self):
         if self.cmd_from_sd:
@@ -355,6 +364,8 @@ class FakeVirtualSD:
         self.printer.send_event("virtual_sdcard:reset_file")
 
     def print_file(self, lines):
+        if self.working:
+            raise GCodeError("SD busy")
         self.reset_file()
         self.current_file, self.lines = object(), list(lines)
         self.do_resume()
@@ -447,8 +458,9 @@ class FakePrinter:
     # Heating takes a minute, with a poll each second
     def wait_for_heat(self, gcmd):
         for _ in range(60):
-            self.heaters._get_temp(self.reactor.now)
-            self.reactor.pause(self.reactor.now + 1)
+            if not self.shutdown:
+                self.heaters._get_temp(self.reactor.now)
+                self.reactor.pause(self.reactor.now + 1)
 
     # A built-in command that runs a script, like homing with a probe
     def home(self, gcmd):
@@ -472,6 +484,7 @@ class FakePrinter:
         self.shutdown = self.vsd.must_pause_work = True
         handlers = self.gcode.handlers
         handlers.update(dict.fromkeys(handlers, self.fail))
+        self.gcode.step = self.fail
 
     # What a macro sees
     def look(self, gcmd):
@@ -638,6 +651,7 @@ class StartupTest(unittest.TestCase):
             ("vsd", "current_file"),
             ("vsd", "cmd_from_sd"),
             ("vsd", "do_cancel"),
+            ("vsd", "gcode"),
             ("vsd", "is_active"),
             ("vsd", "must_pause_work"),
             ("pause_resume", "cmd_CLEAR_PAUSE"),
@@ -694,7 +708,7 @@ class StartupTest(unittest.TestCase):
             ("BEGIN", "delete this line"),
             ("END", "delete this line"),
             ("CHECK", "delete this line"),
-            ("WAIT_TEMPERATURE", "TEMPERATURE_WAIT"),
+            ("WAIT_TEMPERATURE", 'SENSOR="heater_generic chamber"'),
             ("WAIT_HEATER", "M109 S"),
             ("DWELL", "G4 P"),
         ):
@@ -738,13 +752,6 @@ class FakesTest(unittest.TestCase):
         )
         ran = [*HOMED, "a", "nozzle=60"]
         self.assertEqual(printer.end(), (ran, "cancelled", 60))
-
-    def test_paused_print_goes_on(self):
-        printer = run_print(
-            ["HOME", "b"], typed=[(1, "PAUSE"), (30, "RESUME")]
-        )
-        self.assertEqual(printer.end(), ([*HOMED, "b"], "complete", 0))
-        self.assertEqual(printer.reactor.now, 30)
 
 
 class StopTest(PrintTest):
@@ -837,13 +844,56 @@ class CancelTest(PrintTest):
         self.assertEqual(printer.answers, ["ok"] * 4)
         self.assertEqual(len(printer.gcode.responses), 1)
 
-    def test_click_without_a_running_print_is_klippers_own(self):
-        for line, seen, state in (
-            (HOT, "nozzle=60", "complete"),
-            (HOT + "\nPAUSE", "nozzle=60 paused", "cancelled"),
+    def test_print_without_a_click_is_klippers_own(self):
+        cancel = "M104 S60\nG91\nCANCEL_PRINT"
+        for typed, ran, *expected in (
+            ([(1, "c")], ["c", "b"], "complete", 0),
+            ([(1, "SDCARD_PRINT_FILE")], ["b"], "complete", 0),  # SD busy
+            ([(1, "PAUSE"), (30, "c\nRESUME")], ["c", "b"], "complete", 0),
+            ([(1, "M104 S60\nSDCARD_RESET_FILE")], [], "standby", 60),
+            ([(1, cancel)], ["nozzle=60"], "cancelled", 60),
         ):
-            printer = self.print(line, clicks=[5])
-            self.assertEqual(printer.end(), ([seen], state, 60))
+            kw = {"typed": typed, "START": "HOME\na", "kalico": self.kalico}
+            for config in (None, {}):  # None: without the module
+                with self.subTest(typed=typed, config=config):
+                    printer = run_print(["START", "b"], config, **kw)
+                    ran_all = [*HOMED, "a", *ran]
+                    self.assertEqual(printer.end(), (ran_all, *expected))
+
+    def test_console_macros_finish_around_a_failed_line(self):
+        # The line fails at 10 s. Its error G-code waits behind A, and B waits
+        # behind that. Neither A nor B is a line of the file
+        macros = {
+            "A": "G4 P3000\na",
+            "B": "G4 P3000\nb",
+            "FAILS": "HOME\nFAIL",
+        }
+        macros["ON_ERROR"] = "error\nG4 P3000\nhandled"
+        for clicks, ran, nozzle in (
+            ((), ["a", "error", "handled", "b"], 60),
+            ((12,), ["a", "b", SAFE], 0),
+            ((14,), ["a", "error", "b", SAFE], 0),
+            # The file is no longer running, so this is Klipper's own cancel
+            ((17,), ["a", "error", "handled", "b", "nozzle=60"], 60),
+        ):
+            with self.subTest(clicks=clicks):
+                typed = [(1, "A"), (11, "B")]
+                printer = self.print(
+                    HOT, "FAILS", "c", clicks=clicks, typed=typed, **macros
+                )
+                self.assertEqual(printer.end(), (HOMED + ran, "error", nozzle))
+                self.assertEqual(printer.vsd.current_file is None, nozzle == 0)
+
+    def test_click_without_a_running_print_is_klippers_own(self):
+        for file, typed, *expected in (
+            ([HOT], (), ["nozzle=60"], "complete", 60),
+            ([HOT + "\nPAUSE"], (), ["nozzle=60 paused"], "cancelled", 60),
+            ([], [(1, "TYPED")], [*HOMED, "a", "nozzle=60"], "complete", 60),
+        ):
+            printer = self.print(
+                *file, clicks=[5], typed=typed, TYPED=HOT + "\nHOME\na"
+            )
+            self.assertEqual(printer.end(), tuple(expected))
             self.assertEqual(printer.heaters.turned_off_at, [])
 
     def test_queued_commands_cannot_undo_the_safe_state(self):
@@ -870,7 +920,7 @@ class CancelTest(PrintTest):
         for command, *expected in (
             ("M104 S150", [SAFE], "cancelled", 0),
             ("SDCARD_RESET_FILE", [], "standby", 60),
-            ("SDCARD_PRINT_FILE", ["NEW"], "complete", 60),
+            ("SDCARD_RESET_FILE\nSDCARD_PRINT_FILE", ["NEW"], "complete", 60),
         ):
             g90 = "G90_BASE\n" + command
             printer = self.print(
@@ -888,38 +938,85 @@ class CancelTest(PrintTest):
 
     def test_failing_cancel_macro_still_ends_the_print(self):
         # For example CANCEL_PRINT parks the toolhead before homing
-        for macro, turn_off, *expected in (
-            ("", True, HOMED, "cancelled", 0),
-            ("", False, HOMED, "cancelled", 99),
-            ("CANCEL_PRINT_BASE\n", True, HOMED, "cancelled", 0),
+        new = "CANCEL_PRINT_BASE\nSDCARD_PRINT_FILE\n"
+        for typed, macro, turn_off, *expected in (
+            ("", "", True, HOMED, "cancelled", 0),
+            ("", "", False, HOMED, "cancelled", 99),
+            ("PAUSE", "", True, HOMED, "cancelled", 0),
+            ("", "CANCEL_PRINT_BASE\n", True, HOMED, "cancelled", 0),
             # The new print keeps its target
-            ("SDCARD_PRINT_FILE\n", True, [*HOMED, "NEW"], "complete", 99),
+            ("", new, True, [*HOMED, "NEW"], "complete", 99),
         ):
             config = {"turn_off_heaters": turn_off}
             cancel = macro + "M104 S99\nFAIL"
             printer = self.print(
-                "HOME", "b", config=config, CANCEL_PRINT=cancel
+                "HOME",
+                "b",
+                typed=[(1, typed)] if typed else (),
+                config=config,
+                CANCEL_PRINT=cancel,
             )
             self.assertEqual(printer.end(), tuple(expected))
             self.assertEqual(printer.answers, ["step failed"])
             self.assertFalse(printer.guard.pending)
 
-    def test_file_that_replaces_the_print_is_not_touched(self):
-        typed = [(1, "SDCARD_RESET_FILE\n" + HOT + "\nSDCARD_PRINT_FILE")]
-        printer = self.print("HOME", typed=typed, next="LOOK")
-        self.assertEqual(
-            printer.end(), ([*HOMED, "nozzle=60"], "complete", 60)
+    def test_cancel_works_again_after_a_failed_one(self):
+        printer = self.print(
+            "HOME",
+            clicks=[2, 32],
+            typed=[(30, "SDCARD_PRINT_FILE")],
+            next="HOME b",
+            CANCEL_PRINT="LOOK\nFAIL",
         )
-        self.assertFalse(printer.pause_resume.sd_paused)
+        self.assertEqual(printer.end(), ([*HOMED, SAFE] * 2, "cancelled", 0))
+
+    def test_cancel_macro_can_use_the_macro_that_was_stopped(self):
+        cancel = "PARK\nLOOK\nCANCEL_PRINT_BASE"
+        self.assert_cancelled(
+            ["parked"], "PARK", PARK="M109 S60\nparked", CANCEL_PRINT=cancel
+        )
+
+    def test_file_that_replaces_the_print_is_not_touched(self):
+        new = "SDCARD_RESET_FILE\nSDCARD_PRINT_FILE"
+        for typed, turn_off, ran, state, nozzle in (
+            ([(1, "SDCARD_RESET_FILE")], True, [], "standby", 0),
+            (
+                [(1, "SDCARD_RESET_FILE"), (3, "SDCARD_PRINT_FILE")],
+                True,
+                ["nozzle=0 absolute"],
+                "complete",
+                0,
+            ),
+            ([(1, new)], False, ["nozzle=60 absolute"], "complete", 60),
+            ([(1, HOT + "\n" + new)], True, ["nozzle=60"], "complete", 60),
+        ):
+            with self.subTest(typed=typed):
+                printer = self.print(
+                    "M104 S60",
+                    "HOME",
+                    "b",
+                    typed=typed,
+                    next="LOOK",
+                    config={"turn_off_heaters": turn_off},
+                )
+                self.assertEqual(printer.end(), (HOMED + ran, state, nozzle))
+                self.assertFalse(printer.pause_resume.sd_paused)
 
     def test_click_on_the_next_print_is_kept(self):
         # The first click still waits, or its CANCEL_PRINT is running. That
         # macro starts a print each time: nobody cancels the third one
         start = "SDCARD_PRINT_FILE\nG4 P5000"
-        base = "LOOK\nCANCEL_PRINT_BASE"
-        for typed, macro, ran in (
-            ([(1, start)], base, [*HOMED, SAFE]),
-            ([], base + "\n" + start, [*HOMED, SAFE, SAFE, *HOMED, "b"]),
+        cancel = "LOOK\nCANCEL_PRINT_BASE\n"
+        three = [*HOMED, SAFE, SAFE, *HOMED, "b"]
+        for typed, macro, ran, answer in (
+            (
+                [(1, "SDCARD_RESET_FILE\n" + start)],
+                cancel + "a",
+                [*HOMED, SAFE, "a"],
+                "ok",
+            ),
+            ([], cancel + start, three, "ok"),
+            ([], cancel + start + "\nFAIL", three, "step failed"),
         ):
             printer = self.print(
                 "HOME",
@@ -929,6 +1026,7 @@ class CancelTest(PrintTest):
                 CANCEL_PRINT=macro,
             )
             self.assertEqual(printer.gcode.ran, ran)
+            self.assertEqual(printer.answers, [answer] * 2)
 
     def test_typed_cancel_decides_about_the_heaters(self):
         # It closes the file, even after M25, so it runs once. If it fails, the
@@ -942,8 +1040,15 @@ class CancelTest(PrintTest):
             ran = ["nozzle=60", *HOMED, *ran]
             self.assertEqual(printer.end()[:2], (ran, "cancelled"))
 
+    def test_click_after_a_typed_cancel_has_closed_the_file(self):
+        macro = "LOOK\nCANCEL_PRINT_BASE\nG4 P5000"
+        printer = self.print(
+            *SHORT_LINES, typed=[(0.55, "CANCEL_PRINT")], CANCEL_PRINT=macro
+        )
+        self.assertEqual(printer.end(), (["nozzle=60"] * 2, "cancelled", 60))
+
     def test_print_cannot_go_on_after_a_click(self):
-        for typed in ("M24", "PAUSE\nRESUME", "M25\nM24"):
+        for typed in ("M24", "PAUSE\nRESUME", "M25\nM24", "SDCARD_PRINT_FILE"):
             self.assert_cancelled(HOMED, "HOME", "b", typed=[(1, typed)])
 
     def test_cancel_macro_sees_that_the_print_is_paused(self):
@@ -964,26 +1069,42 @@ class CancelTest(PrintTest):
             self.assertEqual(printer.end(), (ran, "cancelled", 0))
 
     def test_shutdown_keeps_klippers_own_error(self):
-        # While the line runs, or while its reader waits for the cancel
-        for typed, ran in (
-            ([(3, "M112")], [*HOMED, "ON_ERROR"]),
-            ([(1, "G4 P9000"), (12, "M112")], HOMED),
+        # In a wait, in another step, and while the reader waits for the cancel
+        for step, clicks, typed, ran, state in (
+            ("M190 S60", (), [(3, "M112")], [], "error"),
+            ("M190 S60", [2.2], [(2.5, "M112")], [], "error"),
+            ("HOME", [2], [(3, "M112")], [], "error"),
+            ("HOME", [2], [(1, "G4 P9000"), (12, "M112")], HOMED, "printing"),
         ):
-            with self.assertLogs(level="ERROR"):
+            with (
+                self.subTest(step=step, typed=typed),
+                mock.patch("logging.exception"),
+            ):
                 printer = self.print(
-                    "START", "b", typed=typed, START="HOME\nFAIL"
+                    "START",
+                    "c",
+                    clicks=clicks,
+                    typed=typed,
+                    START=step + "\nb",
                 )
-            self.assertEqual(printer.gcode.ran, ran)
-            self.assertFalse(printer.vsd.working)
-            self.assertIsNotNone(printer.vsd.current_file)
+                self.assertEqual(printer.end()[:2], (ran, state))
+                self.assertEqual(
+                    printer.answers, ["step failed"] * len(clicks)
+                )
+                self.assertFalse(printer.vsd.working)
+                self.assertIsNotNone(printer.vsd.current_file)
+                self.assertLess(printer.reactor.now, 20)
 
     def test_pause_that_comes_after_the_cancel_is_cleared(self):
         # But not a pause of the next print
-        for typed, paused in (
-            ("PAUSE", False),
-            ("SDCARD_PRINT_FILE\nPAUSE", True),
+        for typed, macro, paused in (
+            ("PAUSE", "CANCEL_PRINT_BASE", False),
+            ("PAUSE", "FAIL", False),
+            ("SDCARD_PRINT_FILE\nPAUSE", "CANCEL_PRINT_BASE", True),
         ):
-            printer = self.print("HOME", typed=[(3, typed)])
+            printer = self.print(
+                "HOME", typed=[(3, typed)], CANCEL_PRINT=macro
+            )
             self.assertEqual(printer.pause_resume.is_paused, paused)
 
     def test_failure_to_clear_the_pause_does_not_shut_klipper_down(self):
@@ -1020,6 +1141,12 @@ class KalicoCancelTest(CancelTest):
             typed=[(0.5, "TYPED")],
             TYPED="MANUAL_PROBE\nM190 S60\nINNER",
             INNER="a",
+        )
+
+        # And one that has started in the line before
+        typed = [(1, "MANUAL_PROBE\na")]
+        self.assert_cancelled(
+            ["a"], "MANUAL_PROBE", "M190 S60", clicks=[30], typed=typed
         )
 
     def test_typed_cancel_that_releases_the_lock_runs_once(self):
