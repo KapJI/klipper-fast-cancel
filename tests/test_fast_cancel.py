@@ -1043,16 +1043,26 @@ class CancelTest(PrintTest):
     def test_replaced_g90_cannot_undo_the_safe_state(self):
         # The typed command makes the click come between two lines of the file
         typed = [(0.55, "G4 P1000")]
-        for command, *expected in (
-            ("M104 S150", [SAFE], "cancelled", 0),
-            ("SDCARD_RESET_FILE", [], "standby", 60),
-            ("SDCARD_RESET_FILE\nSDCARD_PRINT_FILE", ["NEW"], "complete", 60),
+        reset = "SDCARD_RESET_FILE"
+        new = reset + "\nSDCARD_PRINT_FILE"
+        # The target is 60 at the click. CANCEL_PRINT, which would add what it
+        # sees, does not run once the file is gone
+        for command, turn_off, *expected in (
+            ("M104 S150", True, [SAFE], "cancelled", 0),
+            (reset, True, [], "standby", 0),
+            (new, True, ["NEW"], "complete", 0),
+            (reset, False, [], "standby", 60),
+            (new, False, ["NEW"], "complete", 60),
         ):
-            g90 = "G90_BASE\n" + command
-            printer = self.print(
-                *SHORT_LINES, clicks=[1], typed=typed, G90=g90
-            )
-            self.assertEqual(printer.end(), tuple(expected))
+            with self.subTest(command=command, turn_off=turn_off):
+                printer = self.print(
+                    *SHORT_LINES,
+                    clicks=[1],
+                    typed=typed,
+                    config={"turn_off_heaters": turn_off},
+                    G90="G90_BASE\n" + command,
+                )
+                self.assertEqual(printer.end(), tuple(expected))
 
     def test_failing_g90_does_not_stop_the_cancel(self):
         with self.assertLogs(level="ERROR") as logs:

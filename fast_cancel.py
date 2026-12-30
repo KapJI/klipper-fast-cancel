@@ -487,7 +487,9 @@ class FastCancel:
                 return False
             if this_file is None or v_sd.current_file is not this_file:
                 return True  # it has ended, or another print has started
-            # The user's own G90 can turn a heater on, or reset the file
+            # The user's own G90 can turn a heater on, or reset the file. After
+            # a reset, CANCEL_PRINT does not run: turn the heaters off before
+            self._heaters_off()
             self._absolute_mode()
             if v_sd.current_file is not this_file:
                 return True

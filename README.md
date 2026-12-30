@@ -157,6 +157,9 @@ It can now run in the middle of any macro, so make sure that it:
 - **Resets what your macros change for a while**, such as `M83`, speed limits,
   motor current or offsets. The module runs `G90` for you. If you replace `G90`
   with a macro that can fail, `CANCEL_PRINT` must set absolute mode itself.
+  Your `G90` must not reset or replace the print file, for example with
+  `SDCARD_RESET_FILE`: `CANCEL_PRINT` is then skipped, and a heater that your
+  `G90` turned on stays on.
 - **Doesn't rely on a finished `PAUSE`.** If `PAUSE` is stopped halfway,
   Klipper can already count the print as paused, although the toolhead isn't
   parked. If your `CANCEL_PRINT` acts differently for a paused print, list
