@@ -212,7 +212,7 @@ error that names the replacement.
 |---|---|
 | `FAST_CANCEL_BEGIN`, `_END`, `_CHECK` | Delete the line. |
 | `FAST_CANCEL_WAIT_TEMPERATURE SENSOR=chamber MINIMUM=50` | `TEMPERATURE_WAIT SENSOR="heater_generic chamber" MINIMUM=50`. It needs the full config section name, in quotes if it has a space. |
-| `FAST_CANCEL_WAIT_HEATER` | `M109 S...`, `M190 S...` or `TEMPERATURE_WAIT` |
+| `M104 T1 S250`, then `FAST_CANCEL_WAIT_HEATER HEATER=extruder1` | `M109 T1 S250` instead of both. In the same way, `M140 S60` and its wait become `M190 S60`. Keep the target and any `T`: without it, `M109` heats the active extruder. For other heaters, keep the command that sets the target and wait with `TEMPERATURE_WAIT`. |
 | `FAST_CANCEL_DWELL SECONDS=600` | `G4 P600000` |
 | `cancel_gcode` | If it is just `CANCEL_PRINT`, delete the option. Otherwise first move its other commands to your `CANCEL_PRINT` macro. Keep that macro's call to the renamed original, such as `CANCEL_PRINT_BASE`, and don't add a `CANCEL_PRINT` line: the macro would call itself. |
 | `printer.fast_cancel.active` | Delete the check, because this field no longer exists. `cancel_requested` is not a replacement: it means that a cancel is waiting or running. |
