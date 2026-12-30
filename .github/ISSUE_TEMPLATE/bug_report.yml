@@ -1,5 +1,5 @@
 name: Bug report
-description: A cancel, a guarded wait or the installer does not work as the README says
+description: A cancel or the installer does not work as the README says
 labels: [bug]
 body:
   - type: markdown

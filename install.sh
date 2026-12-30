@@ -107,6 +107,6 @@ else
     remove_old_link
     remove_link "${extras_entry}"
     remove_link "${plugins_entry}"
-    echo "Remove [fast_cancel] and any FAST_CANCEL_* commands from your"
+    echo "Remove [fast_cancel] and checks of printer.fast_cancel from your"
     echo "config, then restart Klipper: sudo systemctl restart klipper"
 fi
