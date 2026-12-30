@@ -175,7 +175,9 @@ and have a safe height to move at. Listing the outer macro is simpler.
 3. The macros stop, the heaters turn off and `G90` runs. The console shows
    `Print cancelled` if this interrupted a macro or a wait.
 4. Your `CANCEL_PRINT` macro runs once, and the print is marked **cancelled**.
-   Further clicks for that print are ignored until it has finished.
+   If the print had already failed and Klipper was handling that error, it can
+   stay marked **error**. Further clicks for that print are ignored until the
+   macro has finished.
 
 By default, a cancel request during a running print turns the heaters off and
 runs `G90` before it starts `CANCEL_PRINT`. A `CANCEL_PRINT` that reads heater
@@ -209,10 +211,10 @@ error that names the replacement.
 | Old | Use instead |
 |---|---|
 | `FAST_CANCEL_BEGIN`, `_END`, `_CHECK` | Delete the line. |
-| `FAST_CANCEL_WAIT_TEMPERATURE` | `TEMPERATURE_WAIT`, same parameters |
+| `FAST_CANCEL_WAIT_TEMPERATURE SENSOR=chamber MINIMUM=50` | `TEMPERATURE_WAIT SENSOR="heater_generic chamber" MINIMUM=50`. It needs the full config section name, in quotes if it has a space. |
 | `FAST_CANCEL_WAIT_HEATER` | `M109 S...`, `M190 S...` or `TEMPERATURE_WAIT` |
 | `FAST_CANCEL_DWELL SECONDS=600` | `G4 P600000` |
-| `cancel_gcode` | Move its commands to `CANCEL_PRINT`, then delete the option. |
+| `cancel_gcode` | If it is just `CANCEL_PRINT`, delete the option. Otherwise first move its other commands to your `CANCEL_PRINT` macro. Keep that macro's call to the renamed original, such as `CANCEL_PRINT_BASE`, and don't add a `CANCEL_PRINT` line: the macro would call itself. |
 | `printer.fast_cancel.active` | Delete the check, because this field no longer exists. `cancel_requested` is not a replacement: it means that a cancel is waiting or running. |
 
 ## Limitations
