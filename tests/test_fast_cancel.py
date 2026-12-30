@@ -266,12 +266,20 @@ class FakeGCodeMacro:
     template_class = FakeTemplate
 
     def __init__(self, gcode, section, text):
-        self.section, self.name = "gcode_macro " + section, section.upper()
+        name = section.split()[-1]
+        self.section = "gcode_macro " + name if name == section else section
+        self.gcode, self.name = gcode, name.upper()
         self.in_script = False
         self.template = self.template_class(gcode, text)
-        replaced = gcode.register_command(self.name, None)
-        gcode.register_command(self.name, self.cmd)
-        gcode.register_command(self.name + "_BASE", replaced)
+        self.replaces = self.name in gcode.handlers
+        if not self.replaces:
+            gcode.register_command(self.name, self.cmd)
+
+    def connect(self):  # with rename_existing
+        if self.replaces:
+            replaced = self.gcode.register_command(self.name, None)
+            self.gcode.register_command(self.name, self.cmd)
+            self.gcode.register_command(self.name + "_BASE", replaced)
 
     @contextlib.contextmanager
     def running(self, gcmd):
@@ -536,9 +544,20 @@ class FakePrinter:
             raise ConfigError("Unknown config object '%s'" % (name,))
         return default
 
-    def lookup_objects(self, module):
-        loader = (module, SimpleNamespace())  # as for [gcode_macro] itself
-        return [loader, *((m.section, m) for m in self.macros)]
+    def lookup_objects(self, module=None):
+        others = ("gcode_macro", "gcode_macro ", "heater_generic chamber")
+        found = [
+            *self.objects.items(),
+            *((name, object()) for name in others),
+            *((m.section, m) for m in self.macros),
+        ]
+        if module is None:
+            return found
+        return [
+            (name, obj)
+            for name, obj in found
+            if name == module or name.startswith(module + " ")
+        ]
 
     def load_object(self, config, name):
         assert name == "heaters"
@@ -578,16 +597,26 @@ class FakeConfig:
 # Print the lines of a file, with clicks on Cancel and typed console scripts at
 # the given times. Without a config, this is Klipper without the module
 def run_print(
-    file, config=None, clicks=(), typed=(), kalico=False, next="NEW", **macros
+    file,
+    config=None,
+    clicks=(),
+    typed=(),
+    kalico=False,
+    next="NEW",
+    missing=None,
+    **macros,
 ):
     printer = FakePrinter(kalico)
+    printer.gcode.register_command(missing, None)
     if config is not None:
         printer.guard = fast_cancel.load_config(FakeConfig(printer, **config))
-    printer.send_event("klippy:mcu_identify")
     macros.setdefault("CANCEL_PRINT", "LOOK\nCANCEL_PRINT_BASE")
     macro = FakeKalicoMacro if kalico else FakeGCodeMacro
     for section, text in macros.items():
         printer.macros.append(macro(printer.gcode, section, text))
+    printer.send_event("klippy:mcu_identify")
+    for macro in printer.macros:
+        macro.connect()
     printer.send_event("klippy:connect")
     printer.next = next.split()
     printer.vsd.print_file(file)
@@ -818,6 +847,49 @@ class StopTest(PrintTest):
         self.assert_cancelled(ran, "START", "d", config=config, **macros)
         macros = {"t0": macros["start"], "T0": "T0_BASE\nc"}
         self.assert_cancelled(ran, "T0", "d", **macros)
+
+    def test_macros_with_other_spaces_in_the_section_name_stop(self):
+        for section in (
+            "gcode_macro\tSTART",
+            " gcode_macro START",
+            "gcode_macro  start",
+        ):
+            for text in ("HOME\nb", "M190 S60\nb"):
+                ran = [*HOMED] if "HOME" in text else []
+                self.assert_cancelled(ran, "START", "d", **{section: text})
+            config = {"finish_macros": ("START",)}
+            self.assert_cancelled(
+                [*HOMED, "b"], "START", config=config, **{section: "HOME\nb"}
+            )
+
+    def test_macro_that_owns_a_wait_command_is_no_wait(self):
+        # Klipper has no M190 without a heated bed, so a macro can be M190
+        for own, wait in (("M190", "M109"), ("M109", "M190")):
+            text = wait + " S60\na"
+            for macros in (
+                {own: text},
+                {own: "DOCK\nb", "DOCK": text},
+                {own.lower(): text},
+            ):
+                ran = ["a", "b"] if "DOCK" in macros else ["a"]
+                printer = self.assert_cancelled(
+                    ran,
+                    own,
+                    "d",
+                    config={"finish_macros": (own,)},
+                    missing=own,
+                    **macros,
+                )
+                self.assertEqual(printer.heaters.turned_off_at[0], 60)
+            self.assert_cancelled([], own, "d", missing=own, **{own: text})
+            # A macro around the real wait: only finish_macros protects it
+            wrapper = {own: own + "_BASE S60\na"}
+            self.assert_cancelled([], own, "d", **wrapper)
+            config = {"finish_macros": (own,)}
+            printer = self.assert_cancelled(
+                ["a"], own, "d", config=config, **wrapper
+            )
+            self.assertEqual(printer.heaters.turned_off_at[0], 60)
 
     def test_macro_that_replaces_a_command_stops(self):
         for name in ("HOME", "PAUSE", "T", "TOOL1"):  # not tool changes

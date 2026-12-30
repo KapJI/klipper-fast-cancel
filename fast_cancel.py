@@ -16,7 +16,6 @@
 # It wraps private functions of Klipper:
 # pyright: reportPrivateUsage=false
 import contextlib
-import functools
 import logging
 
 # Klipper ships no type hints. These describe only the parts used here, for
@@ -110,7 +109,7 @@ if TYPE_CHECKING:
         def load_object(
             self, config: "Config", section: Literal["heaters"]
         ) -> Heaters: ...
-        def lookup_objects(self, module: str) -> list[tuple[str, Any]]: ...
+        def lookup_objects(self) -> list[tuple[str, Any]]: ...
         @overload
         def lookup_object(self, name: Literal["gcode"]) -> GCode: ...
         @overload
@@ -215,13 +214,33 @@ class FastCancel:
             % (name, REPLACED[name[len("FAST_CANCEL_") :]])
         )
 
+    # Every [gcode_macro NAME]. Klipper also loads one that has a tab or more
+    # spaces in its header, but lookup_objects("gcode_macro") leaves it out
+    def _macros(self) -> "list[tuple[str, Macro]]":
+        # A macro and its wrapper can both be START_PRINT here, if one section
+        # has the name in lower case. So never look one up by its name
+        macros: "list[tuple[str, Macro]]" = []
+        for section, obj in self.printer.lookup_objects():
+            words = section.split()
+            if len(words) == 2 and words[0] == "gcode_macro":
+                macros.append((words[1].upper(), obj))
+        return macros
+
     # After all sections have loaded, before macros rename these commands
     def _take_commands(self) -> None:
+        # Without a heated bed, M190 can be a macro. It is not a wait then
+        macros = [getattr(m, "cmd", None) for _, m in self._macros()]
         for name in WAITS:
             prev = self.gcode.register_command(name, None)
             if prev is not None:
+                # Not a partial: Kalico would show its docstring in HELP
                 self.gcode.register_command(
-                    name, functools.partial(self._wait, prev, name)
+                    name,
+                    prev
+                    if prev in macros
+                    else lambda gcmd, prev=prev, name=name: self._wait(
+                        prev, name, gcmd
+                    ),
                 )
 
     def _connect(self) -> None:
@@ -234,13 +253,7 @@ class FastCancel:
                 "[fast_cancel] requires [%s]" % (missing,)
             )
         self.v_sd, self.pause_resume = v_sd, pr
-        # A macro and its wrapper can both be START_PRINT here, if one section
-        # has the name in lower case. So never look one up by its name
-        macros: "list[tuple[str, Macro]]" = [
-            (name.split()[1].upper(), m)
-            for name, m in self.printer.lookup_objects("gcode_macro")
-            if name != "gcode_macro"  # the object that loads the macros
-        ]
+        macros = self._macros()
         ep = getattr(self.printer.lookup_object("webhooks"), "_endpoints", {})
         if "pause_resume/cancel" not in ep or not all(
             hasattr(obj, name)
