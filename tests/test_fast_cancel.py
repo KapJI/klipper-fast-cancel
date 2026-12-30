@@ -1,21 +1,28 @@
 """Tests for fast_cancel against small fakes of the Klipper objects it uses.
 
-The fake reactor runs on simulated time: pause() jumps the clock to the
-requested wake time, running any events scheduled before it. That lets a test
-deliver a cancel request in the middle of a wait and see when the wait ends.
+The fakes copy what a cancel depends on: the reader of the print file, the
+G-code lock, macros and the pause state. The fake reactor runs on simulated
+time, with each task in its own thread and only one running: pause() lets the
+next task run. That lets a test click Cancel in the middle of a wait and see
+when the wait ends.
 
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
 
+import contextlib
 import functools
+import heapq
+import itertools
 import os
 import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
 sys.path.insert(0, REPO)
@@ -34,73 +41,73 @@ class GCodeError(Exception):
     pass
 
 
-class FakeTimer:
-    def __init__(self, callback, waketime):
-        self.callback = callback
-        self.waketime = waketime
-
-
 class FakeReactor:
     NOW = 0.0
     NEVER = 9999999999999999.0
 
     def __init__(self):
         self.now = 0.0
-        self.events = []  # (time, fn) run by pause() when time passes
-        self.timers = []
-        self.callbacks = []
+        self.task = None  # the one that is running
+        self.queue = []  # (time, order, task) for tasks that wait for a time
+        self.order = itertools.count()
+        self.switch = threading.Semaphore(0)
+        self.errors = []
 
     def monotonic(self):
         return self.now
 
     def at(self, when, fn):
-        self.events.append((when, fn))
-        self.events.sort(key=lambda e: e[0])
+        def run():
+            task.acquire()
+            try:
+                fn()
+            except BaseException as e:  # noqa: BLE001 - run() raises it
+                self.errors.append(e)
+            self.switch.release()
+
+        task = threading.Semaphore(0)
+        threading.Thread(target=run, daemon=True).start()
+        self.wake(task, when)
+
+    def wake(self, task, when):
+        when = max(self.now, when)
+        heapq.heappush(self.queue, (when, next(self.order), task))
 
     # A wait still running after this much simulated time never ends
-    LIMIT = 3600.0
+    LIMIT = 200.0
 
     def pause(self, waketime):
-        if waketime > self.LIMIT:
-            raise AssertionError("wait still running at t=%s" % (waketime,))
-        while self.events and self.events[0][0] <= waketime:
-            when, fn = self.events.pop(0)
-            self.now = max(self.now, when)
-            fn()
-        self.now = max(self.now, waketime)
+        task = self.task
+        if waketime != self.NEVER:
+            self.wake(task, waketime)
+        self.switch.release()
+        task.acquire()
         return self.now
 
-    def register_timer(self, callback, waketime):
-        timer = FakeTimer(callback, waketime)
-        self.timers.append(timer)
-        return timer
-
-    def unregister_timer(self, timer):
-        self.timers.remove(timer)
-
-    def run_timers(self):
-        for timer in list(self.timers):
-            if timer.waketime <= self.now:
-                timer.waketime = timer.callback(self.now)
-                if timer.waketime == self.NEVER and timer in self.timers:
-                    self.timers.remove(timer)
+    def run(self):
+        while self.queue:
+            self.now, _, self.task = heapq.heappop(self.queue)
+            assert self.now <= self.LIMIT, "a wait is still running"
+            self.task.release()
+            self.switch.acquire()
+            if self.errors:  # it would shut Klipper down
+                raise self.errors[0]
 
     def register_callback(self, callback):
-        self.callbacks.append(callback)
-
-    def run_callbacks(self):
-        callbacks, self.callbacks = self.callbacks, []
-        for cb in callbacks:
-            cb(self.now)
+        self.at(self.now, lambda: callback(self.now))
 
 
 class FakeGCodeCommand:
     error = GCodeError
     _missing = object()
 
-    def __init__(self, params=None):
-        self.params = params or {}
-        self.responses = []
+    def __init__(self, line, context):
+        self.command, *words = line.split()
+        self.params = {w[0]: w[1:] for w in words}
+        self._context = context
+
+    def get_command(self):
+        return self.command
 
     def get(self, name, default=_missing):
         if name in self.params:
@@ -117,41 +124,62 @@ class FakeGCodeCommand:
             raise self.error("%s must be above %s" % (name, above))
         return value
 
-    def respond_info(self, msg):
-        self.responses.append(msg)
-
 
 class FakeMutex:
-    """Held by the print file line that is running; waiting lets it finish."""
+    """Tasks get the lock in the order in which they asked for it."""
 
-    def __init__(self):
-        self.rest_of_line = lambda: None
+    def __init__(self, reactor):
+        self.reactor = reactor
+        self.locked = False
+        self.waiting = []
 
     def __enter__(self):
-        self.rest_of_line()
+        if self.locked:
+            self.waiting.append(self.reactor.task)
+            self.reactor.pause(self.reactor.NEVER)
+        self.locked = True
 
-    def __exit__(self, exc_type, exc, tb):
-        pass
+    def __exit__(self, exc_type=None, exc=None, tb=None):
+        self.locked = bool(self.waiting)
+        if self.waiting:
+            self.reactor.wake(self.waiting.pop(0), self.reactor.NOW)
 
 
 class FakeGCode:
     error = GCodeError
 
-    def __init__(self):
+    def __init__(self, reactor):
         self.handlers = {}
-        self.help = {}
-        self.scripts = []
-        self.on_script = lambda script: None
-        self.mutex = FakeMutex()
+        self.ran = []  # commands without a handler: steps that take no time
+        self.mutex = FakeMutex(reactor)
         self.responses = []
 
     def register_command(self, cmd, func, desc=None):
+        if func is None:
+            return self.handlers.pop(cmd, None)
         self.handlers[cmd] = func
-        self.help[cmd] = desc
 
-    def run_script_from_command(self, script):
-        self.scripts.append(script)
-        self.on_script(script)
+    def dispatch(self, line, context=None):
+        gcmd = FakeGCodeCommand(line, context)
+        try:
+            self.handlers.get(gcmd.command, self.step)(gcmd)
+        except self.error as e:
+            self.responses.append(str(e))
+            raise
+
+    def step(self, gcmd):
+        self.ran.append(gcmd.command)
+
+    def _process_commands(self, commands, need_ack=True):
+        for line in commands:
+            self.dispatch(line)
+
+    def run_script_from_command(self, script, gcmd=None):
+        self._process_commands(script.split("\n"), need_ack=False)
+
+    def run_script(self, script):
+        with self.mutex:
+            self.run_script_from_command(script)
 
     def get_mutex(self):
         return self.mutex
@@ -159,116 +187,218 @@ class FakeGCode:
     def respond_info(self, msg):
         self.responses.append(msg)
 
-    def run(self, cmd, **params):
-        gcmd = FakeGCodeCommand({k: str(v) for k, v in params.items()})
-        self.handlers[cmd](gcmd)
-        return gcmd
+
+class FakeKalicoContext:
+    """On Kalico a script owns the lock, and its commands can release it."""
+
+    def __init__(self, mutex, owner=False):
+        self.mutex = mutex
+        self.owner = owner
+
+    def get_root(self):
+        return self
+
+    def acquire_mutex(self):
+        if not self.owner:
+            self.mutex.__enter__()
+        self.owner = True
+
+    def release_mutex(self):
+        self.owner = False
+        self.mutex.__exit__()
+
+    @contextlib.contextmanager
+    def manage(self):
+        release_on_exit = not self.owner
+        try:
+            yield
+        finally:
+            if release_on_exit and self.owner:
+                self.release_mutex()
+
+
+class FakeKalicoGCode(FakeGCode):
+    def _process_commands(self, commands, ack_callback, context):
+        with context.manage():
+            for line in commands:
+                context.acquire_mutex()
+                self.dispatch(line, context)
+
+    # A command can pass itself on, so that its script belongs to the line
+    def run_script_from_command(self, script, gcmd=None):
+        context = gcmd and gcmd._context or FakeKalicoContext(self.mutex, True)
+        self._process_commands(script.split("\n"), None, context)
+
+    def run_script(self, script):
+        context = FakeKalicoContext(self.mutex)
+        self._process_commands(script.split("\n"), None, context)
 
 
 class FakeTemplate:
-    def __init__(self, text):
+    def __init__(self, gcode, text):
+        self.gcode = gcode
         self.text = text
 
-    def render(self):
-        return self.text
+    def run_gcode_from_command(self, context=None):
+        self.gcode.run_script_from_command(self.text)
+
+
+class FakeKalicoScript(FakeTemplate):
+    def run_gcode(self, gcmd):
+        for part in self.text.split("\n\n"):  # a Python macro runs several
+            commands = part.split("\n")
+            self.gcode._process_commands(commands, None, gcmd._context)
+
+
+class FakeKalicoTemplate:
+    def __init__(self, gcode, text):
+        self.gcode = gcode
+        self.reload(text)
+
+    def reload(self, text):
+        self.function = FakeKalicoScript(self.gcode, text)
+
+    def __getattr__(self, name):
+        return getattr(self.function, name)
 
 
 class FakeGCodeMacro:
-    def load_template(self, config, option, default):
-        return FakeTemplate(config.values.get(option, default))
+    def __init__(self, gcode, alias, text):
+        self.alias = alias
+        self.in_script = False
+        self.kalico = isinstance(gcode, FakeKalicoGCode)
+        template = FakeKalicoTemplate if self.kalico else FakeTemplate
+        self.template = template(gcode, text)
+        replaced = gcode.register_command(alias, None)
+        gcode.register_command(alias, self.cmd)
+        gcode.register_command(alias + "_BASE", replaced)
 
-
-class FakeSensor:
-    """Temperature follows temp_at(time); target is fixed."""
-
-    def __init__(self, temp_at, target=0.0):
-        self.temp_at = temp_at
-        self.target = target
-
-    def get_temp(self, eventtime):
-        return self.temp_at(eventtime), self.target
-
-
-class FakeHeater(FakeSensor):
-    def __init__(self, temp_at, target, settled_at):
-        FakeSensor.__init__(self, temp_at, target)
-        self.settled_at = settled_at
-
-    def check_busy(self, eventtime):
-        return eventtime < self.settled_at
+    def cmd(self, gcmd):
+        if self.in_script:
+            raise gcmd.error("Macro %s called recursively" % (self.alias,))
+        self.in_script = True
+        try:
+            if self.kalico:
+                self.template.run_gcode(gcmd)
+            else:
+                self.template.run_gcode_from_command()
+        finally:
+            self.in_script = False
 
 
 class FakeHeaters:
-    def __init__(self, reactor, config_error):
+    def __init__(self, reactor):
         self.reactor = reactor
-        self.config_error = config_error
-        self.heaters = {}
+        self.nozzle = 0.0  # the target
         self.turned_off_at = []
 
-    def lookup_heater(self, name):
-        if name not in self.heaters:
-            raise self.config_error("Unknown heater '%s'" % (name,))
-        return self.heaters[name]
+    def set(self, target):
+        self.nozzle = target
+
+    def _get_temp(self, eventtime):
+        return "T:20"
 
     def turn_off_all_heaters(self, print_time=0.0):
         self.turned_off_at.append(self.reactor.now)
-        for heater in self.heaters.values():
-            heater.target = 0.0
-
-
-class FakeToolhead:
-    def __init__(self):
-        self.waited_moves = 0
-
-    def get_last_move_time(self):
-        return 0.0
-
-    def wait_moves(self):
-        self.waited_moves += 1
+        self.nozzle = 0.0
 
 
 class FakeVirtualSD:
-    def __init__(self):
-        self.current_file = object()
-        self.file_position = 1234
-        self.cmd_from_sd = True
-        self.active = True
-        self.cancelled = []
+    def __init__(self, printer):
+        self.printer = printer
+        self.reactor = printer.reactor
+        self.gcode = printer.gcode
+        self.current_file = None
+        self.cmd_from_sd = self.must_pause_work = self.working = False
 
     def is_active(self):
-        return self.active
+        return self.working
+
+    def work(self):
+        self.state = "printing"
+        while self.lines and not self.must_pause_work:
+            if self.gcode.mutex.locked:
+                self.reactor.pause(self.reactor.now + 0.05)
+                continue
+            self.cmd_from_sd = True
+            try:
+                self.gcode.run_script(self.lines.pop(0))
+            except GCodeError:
+                self.gcode.run_script("ON_ERROR")
+                self.state, self.must_pause_work = "error", True
+            self.cmd_from_sd = False
+        if not self.must_pause_work:
+            self.current_file, self.state = None, "complete"
+        self.working = False
+
+    def do_pause(self):
+        self.must_pause_work = True
+        while self.working and not self.cmd_from_sd:
+            self.reactor.pause(self.reactor.now + 0.001)
+
+    def do_resume(self):
+        if self.working:
+            raise GCodeError("SD busy")
+        self.must_pause_work, self.working = False, True
+        self.reactor.at(self.reactor.now, self.work)
 
     def do_cancel(self):
-        self.cancelled.append(self.current_file)
-        self.current_file = None
-        self.active = False
+        if self.current_file is not None:
+            self.do_pause()
+            self.current_file, self.state = None, "cancelled"
 
+    def reset_file(self):
+        if self.cmd_from_sd:
+            raise GCodeError("SDCARD_RESET_FILE cannot be run from the sdcard")
+        self.do_cancel()
+        self.state = "standby"
+        self.printer.send_event("virtual_sdcard:reset_file")
 
-class FakeWebhooks:
-    def __init__(self):
-        self.original_calls = []
-        self._endpoints = {ENDPOINT: self.original_calls.append}
+    def print_file(self, lines):
+        self.reset_file()
+        self.current_file, self.lines = object(), list(lines)
+        self.do_resume()
 
 
 class FakePauseResume:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, printer):
+        self.printer = printer
+        self.is_paused = self.sd_paused = False
+
+    def cancel_request(self, web_request):
+        self.printer.gcode.run_script("CANCEL_PRINT")
+
+    def cmd_PAUSE(self, gcmd):
+        self.sd_paused = self.printer.vsd.working
+        self.printer.vsd.do_pause()
+        self.is_paused = True
+
+    def cmd_RESUME(self, gcmd):
+        self.printer.vsd.do_resume()
+        self.is_paused = self.sd_paused = False
 
     def cmd_CLEAR_PAUSE(self, gcmd):
-        self.calls.append("clear")
+        self.is_paused = False
+
+    def cmd_CANCEL_PRINT(self, gcmd):
+        if self.printer.vsd.working or self.sd_paused:
+            self.printer.vsd.do_cancel()
+        self.cmd_CLEAR_PAUSE(gcmd)
 
 
 class FakePrinter:
     config_error = ConfigError
+    command_error = GCodeError
 
-    def __init__(self):
+    def __init__(self, kalico=False):
         self.reactor = FakeReactor()
-        self.gcode = FakeGCode()
-        self.heaters = FakeHeaters(self.reactor, ConfigError)
-        self.toolhead = FakeToolhead()
-        self.vsd = FakeVirtualSD()
-        self.webhooks = FakeWebhooks()
-        self.pause_resume = FakePauseResume()
+        self.gcode = (FakeKalicoGCode if kalico else FakeGCode)(self.reactor)
+        self.heaters = FakeHeaters(self.reactor)
+        self.toolhead = SimpleNamespace(dwell=self.dwell)
+        self.vsd = FakeVirtualSD(self)
+        self.pause_resume = FakePauseResume(self)
+        cancel = self.pause_resume.cancel_request
+        self.webhooks = SimpleNamespace(_endpoints={ENDPOINT: cancel})
         self.objects = {
             "gcode": self.gcode,
             "heaters": self.heaters,
@@ -281,6 +411,97 @@ class FakePrinter:
         self.start_args = {}
         self.log = []
         self.shutdown = False
+        self.macros = []
+        self.guard = None
+        self.absolute = True
+        self.dwells = []
+        self.answers = []  # to the front end, for each click
+        for cmd, func in {
+            "G4": lambda gcmd: self.dwell(gcmd.get_float("P") / 1000),
+            "G90": lambda gcmd: setattr(self, "absolute", True),
+            "G91": lambda gcmd: setattr(self, "absolute", False),
+            "M104": lambda gcmd: self.heaters.set(gcmd.get_float("S")),
+            "M109": self.wait_for_heat,
+            "M190": self.wait_for_heat,
+            "TEMPERATURE_WAIT": self.wait_for_heat,
+            "HOME": self.home,
+            "MANUAL_PROBE": self.manual_probe,
+            "BED_TILT": self.manual_probe,
+            "FAIL": self.fail,
+            "RELOAD": lambda gcmd: self.macros[0].template.reload("HOME\nb"),
+            "LOOK": self.look,
+            "M24": lambda gcmd: self.vsd.do_resume(),
+            "M25": lambda gcmd: self.vsd.do_pause(),
+            "PAUSE": self.pause_resume.cmd_PAUSE,
+            "RESUME": self.pause_resume.cmd_RESUME,
+            "CANCEL_PRINT": self.pause_resume.cmd_CANCEL_PRINT,
+            "SDCARD_RESET_FILE": lambda gcmd: self.vsd.reset_file(),
+            "SDCARD_PRINT_FILE": lambda gcmd: self.vsd.print_file(self.next),
+        }.items():
+            self.gcode.register_command(cmd, func)
+
+    def dwell(self, delay):
+        self.dwells.append(delay)
+        self.reactor.pause(self.reactor.now + delay)
+
+    # Heating takes a minute, with a poll each second
+    def wait_for_heat(self, gcmd):
+        for _ in range(60):
+            self.heaters._get_temp(self.reactor.now)
+            self.reactor.pause(self.reactor.now + 1)
+
+    # A built-in command that runs a script, like homing with a probe
+    def home(self, gcmd):
+        self.reactor.pause(self.reactor.now + 10)
+        self.gcode.run_script_from_command("PROBE_DOWN", gcmd)
+        self.gcode.ran.append("homed")
+
+    # On Kalico they release the lock while they wait for the user
+    def manual_probe(self, gcmd):
+        gcmd._context.release_mutex()
+        self.reactor.pause(self.reactor.now + 10)
+        gcmd._context.acquire_mutex()
+        if gcmd.get_command() == "BED_TILT":
+            self.home(gcmd)
+
+    def fail(self, gcmd):
+        raise GCodeError("step failed")
+
+    # An emergency stop does not wait for the lock
+    def shut_down(self):
+        self.shutdown = self.vsd.must_pause_work = True
+        handlers = self.gcode.handlers
+        handlers.update(dict.fromkeys(handlers, self.fail))
+
+    # What a macro sees
+    def look(self, gcmd):
+        status = self.guard.get_status(0) if self.guard else {}
+        flags = {
+            "absolute": self.absolute,
+            "paused": self.pause_resume.is_paused,
+            "requested": status.get("cancel_requested"),
+        }
+        seen = [
+            "nozzle=%d" % (self.heaters.nozzle,),
+            *filter(flags.get, flags),
+        ]
+        self.gcode.ran.append(" ".join(seen))
+
+    def end(self):
+        return self.gcode.ran, self.vsd.state, self.heaters.nozzle
+
+    def click(self):
+        try:
+            self.webhooks._endpoints[ENDPOINT]("web_request")
+            self.answers.append("ok")
+        except GCodeError as e:
+            self.answers.append(str(e))
+
+    def type(self, script):
+        if script == "M112":
+            return self.shut_down()
+        with contextlib.suppress(GCodeError):  # the console shows it
+            self.gcode.run_script(script)
 
     def get_reactor(self):
         return self.reactor
@@ -292,11 +513,12 @@ class FakePrinter:
             raise ConfigError("Unknown config object '%s'" % (name,))
         return default
 
+    def lookup_objects(self, module):
+        return [("%s %s" % (module, m.alias), m) for m in self.macros]
+
     def load_object(self, config, name):
-        if name == "heaters":
-            return self.heaters
-        assert name == "gcode_macro"
-        return FakeGCodeMacro()
+        assert name == "heaters"
+        return self.heaters
 
     def register_event_handler(self, event, callback):
         self.handlers.setdefault(event, []).append(callback)
@@ -326,28 +548,30 @@ class FakeConfig:
     def getboolean(self, option, default):
         return self.values.get(option, default)
 
+    getlist = getboolean
 
-def make_guard(**config_values):
-    printer = FakePrinter()
-    guard = fast_cancel.load_config(FakeConfig(printer, **config_values))
+
+# Print the lines of a file, with clicks on Cancel and typed console scripts at
+# the given times. Without a config, this is Klipper without the module
+def run_print(
+    file, config=None, clicks=(), typed=(), kalico=False, next="NEW", **macros
+):
+    printer = FakePrinter(kalico)
+    if config is not None:
+        printer.guard = fast_cancel.load_config(FakeConfig(printer, **config))
+    printer.send_event("klippy:mcu_identify")
+    macros.setdefault("CANCEL_PRINT", "LOOK\nCANCEL_PRINT_BASE")
+    for alias, text in macros.items():
+        printer.macros.append(FakeGCodeMacro(printer.gcode, alias, text))
     printer.send_event("klippy:connect")
-    return printer, guard
-
-
-def run_fallback(printer):
-    printer.reactor.run_timers()
-    printer.reactor.run_callbacks()
-
-
-def request_cancel(printer, web_request="web_request"):
-    printer.webhooks._endpoints[ENDPOINT](web_request)
-
-
-def reset_file(printer, next_file=None):
-    # Klipper closes the old file and sends reset_file before it loads another
-    printer.vsd.current_file = None
-    printer.send_event("virtual_sdcard:reset_file")
-    printer.vsd.current_file = next_file
+    printer.next = next.split()
+    printer.vsd.print_file(file)
+    for when in clicks:
+        printer.reactor.at(when, printer.click)
+    for when, script in typed:
+        printer.reactor.at(when, functools.partial(printer.type, script))
+    printer.reactor.run()
+    return printer
 
 
 class LoadTest(unittest.TestCase):
@@ -355,7 +579,7 @@ class LoadTest(unittest.TestCase):
         # In a new process, because this one has already loaded the module and
         # everything unittest needs. CI runs this on Python 3.9 too.
         script = (
-            "import logging, sys; before = set(sys.modules);"
+            "import contextlib, logging, sys; before = set(sys.modules);"
             " import fast_cancel; print(*set(sys.modules) - before)"
         )
         loaded = subprocess.run(
@@ -400,15 +624,7 @@ class StartupTest(unittest.TestCase):
 
     def test_reports_status_before_klipper_connects(self):
         guard = fast_cancel.load_config(FakeConfig(FakePrinter()))
-        self.assertEqual(
-            guard.get_status(0.0), {"active": False, "cancel_requested": False}
-        )
-
-    def test_wraps_klippers_cancel_endpoint(self):
-        printer, guard = make_guard()
-        self.assertEqual(
-            printer.webhooks._endpoints[ENDPOINT], guard._handle_cancel_request
-        )
+        self.assertEqual(guard.get_status(0.0), {"cancel_requested": False})
 
     def test_refuses_to_start_without_pause_resume(self):
         printer = FakePrinter()
@@ -420,10 +636,14 @@ class StartupTest(unittest.TestCase):
     def test_refuses_to_start_when_klipper_internals_changed(self):
         for owner, attr in (
             ("vsd", "current_file"),
-            ("vsd", "file_position"),
             ("vsd", "cmd_from_sd"),
             ("vsd", "do_cancel"),
+            ("vsd", "is_active"),
+            ("vsd", "must_pause_work"),
             ("pause_resume", "cmd_CLEAR_PAUSE"),
+            ("pause_resume", "sd_paused"),
+            ("gcode", "_process_commands"),
+            ("heaters", "_get_temp"),
             ("webhooks", "_endpoints"),
             ("webhooks", "the cancel endpoint"),
         ):
@@ -442,6 +662,8 @@ class StartupTest(unittest.TestCase):
                     ),
                 )
                 printer.objects.update(
+                    gcode=printer.gcode,
+                    heaters=printer.heaters,
                     virtual_sdcard=printer.vsd,
                     webhooks=printer.webhooks,
                     pause_resume=printer.pause_resume,
@@ -463,625 +685,350 @@ class StartupTest(unittest.TestCase):
         ):
             printer.send_event("klippy:connect")
 
+    def test_refuses_an_unknown_name_in_finish_macros(self):
+        with self.assertRaisesRegex(ConfigError, "no macro PARK"):
+            run_print([], {"finish_macros": ("park",)}, DOCK="a")
 
-class CancelRoutingTest(unittest.TestCase):
-    def test_cancel_outside_a_section_uses_klippers_cancel(self):
-        printer, guard = make_guard()
-        request_cancel(printer)
-        self.assertEqual(printer.webhooks.original_calls, ["web_request"])
-        self.assertEqual(printer.heaters.turned_off_at, [])
-        self.assertFalse(guard.cancel_requested)
+    def test_old_commands_name_their_replacement(self):
+        for command, replacement in (
+            ("BEGIN", "delete this line"),
+            ("END", "delete this line"),
+            ("CHECK", "delete this line"),
+            ("WAIT_TEMPERATURE", "TEMPERATURE_WAIT"),
+            ("WAIT_HEATER", "M109 S"),
+            ("DWELL", "G4 P"),
+        ):
+            printer = run_print(["FAST_CANCEL_" + command, "b"], {})
+            self.assertIn(replacement, str(printer.gcode.responses))
+            self.assertEqual(printer.vsd.state, "error")
 
-    def test_cancel_in_a_section_turns_heaters_off_without_queueing(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        printer.reactor.now = 7.0
-        request_cancel(printer)
-        self.assertEqual(printer.heaters.turned_off_at, [7.0])
-        self.assertEqual(printer.webhooks.original_calls, [])
-        self.assertTrue(guard.get_status(7.0)["cancel_requested"])
 
-    def test_turn_off_heaters_false_leaves_heaters_alone(self):
-        printer, guard = make_guard(turn_off_heaters=False)
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        self.assertEqual(printer.heaters.turned_off_at, [])
-        self.assertTrue(guard.cancel_requested)
+# What CANCEL_PRINT has to see: heaters off, absolute mode, cancel_requested
+SAFE = "nozzle=0 absolute requested"
+HOMED = ["PROBE_DOWN", "homed"]  # what the built-in HOME does in 10 s
+HOT = "M104 S60\nG91"
+SHORT_LINES = [HOT] + ["G4 P100"] * 40
 
-    def test_begin_outside_an_sd_print_leaves_cancels_unguarded(self):
-        printer, guard = make_guard()
-        printer.vsd.cmd_from_sd = False  # e.g. START_PRINT from the console
-        gcmd = printer.gcode.run("FAST_CANCEL_BEGIN")
-        self.assertIn(
-            "not running from a virtual_sdcard print", gcmd.responses[0]
+
+class PrintTest(unittest.TestCase):
+    kalico = False
+
+    # HOME takes 10 s, so by default the click comes while it runs
+    def print(self, *file, config=None, clicks=(2,), **kw):
+        return run_print(file, config or {}, clicks, kalico=self.kalico, **kw)
+
+    def assert_cancelled(self, ran, *file, **kw):
+        with self.subTest(file=file, **kw):
+            printer = self.print(*file, **kw)
+            self.assertEqual(printer.gcode.ran, [*ran, SAFE])
+            self.assertEqual(printer.vsd.state, "cancelled")
+            self.assertEqual(printer.answers[0], "ok")
+            self.assertFalse(printer.pause_resume.is_paused)
+            self.assertFalse(printer.pause_resume.sd_paused)
+            self.assertFalse(printer.guard.pending)
+        return printer
+
+
+class FakesTest(unittest.TestCase):
+    """The fakes behave like Klipper without the module."""
+
+    def test_cancel_waits_for_the_whole_macro(self):
+        printer = run_print(
+            ["START", "b"], clicks=[1], START=HOT + "\nHOME\na"
         )
-        request_cancel(printer)
-        self.assertEqual(printer.webhooks.original_calls, ["web_request"])
+        ran = [*HOMED, "a", "nozzle=60"]
+        self.assertEqual(printer.end(), (ran, "cancelled", 60))
 
-    def test_section_ends_when_the_sd_print_moves_to_the_next_line(self):
-        # A START_PRINT without FAST_CANCEL_END must not keep swallowing
-        # cancels for the rest of the print.
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        self.assertTrue(guard.get_status(0.0)["active"])
-        printer.vsd.file_position += 30
-        self.assertFalse(guard.get_status(0.0)["active"])
-        request_cancel(printer)
-        self.assertEqual(printer.webhooks.original_calls, ["web_request"])
-
-    def test_section_does_not_carry_over_to_a_new_file(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        printer.vsd.current_file = object()  # same position, new print
-        request_cancel(printer)
-        self.assertEqual(printer.webhooks.original_calls, ["web_request"])
-
-    def test_unconsumed_cancel_is_passed_on_once_the_section_ends(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        run_fallback(printer)  # still in the section
-        self.assertEqual(printer.gcode.scripts, [])
-        printer.vsd.file_position += 30  # macro ended without END
-        printer.reactor.now = 0.5
-        run_fallback(printer)
-        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-        self.assertFalse(guard.cancel_requested)
-
-    def test_guarded_command_on_a_later_line_consumes_the_cancel(self):
-        # The heaters are off, so a wait there would never end on its own
-        for command, params in (
-            ("END", {}),
-            ("CHECK", {}),
-            ("DWELL", {"SECONDS": 600}),
-            ("WAIT_TEMPERATURE", {"SENSOR": "bed", "MINIMUM": 60}),
-        ):
-            with self.subTest(command):
-                printer, guard = make_guard()
-                printer.heaters.heaters["bed"] = FakeSensor(lambda t: 25.0)
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                printer.vsd.file_position += 30
-                with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-                    printer.gcode.run("FAST_CANCEL_" + command, **params)
-                run_fallback(printer)
-                self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-
-    def test_failing_cancel_macro_still_stops_its_print(self):
-        # For example CANCEL_PRINT parks the toolhead before homing. An error
-        # that escapes a reactor callback would shut Klipper down.
-        def load_another(printer):
-            reset_file(printer, next_file=object())
-
-        def pause(printer):  # ran while the cancel waited
-            printer.vsd.active = False
-
-        for when, macro, config, stopped, target in (
-            ("before CANCEL_PRINT_BASE", lambda printer: None, {}, 1, 0.0),
-            (
-                "turn_off_heaters is off",
-                lambda printer: None,
-                {"turn_off_heaters": False},
-                1,
-                150.0,
-            ),
-            ("the print is paused", pause, {}, 1, 0.0),
-            (
-                "after CANCEL_PRINT_BASE",
-                lambda printer: printer.vsd.do_cancel(),
-                {},
-                1,
-                0.0,
-            ),
-            ("after starting another file", load_another, {}, 0, 150.0),
-        ):
-            with self.subTest(when):
-                printer, guard = make_guard(**config)
-                this_file = printer.vsd.current_file
-                heater = printer.heaters.heaters["extruder"] = FakeSensor(
-                    lambda t: 25.0
-                )
-
-                def fail(script, printer=printer, macro=macro, heater=heater):
-                    macro(printer)
-                    heater.target = 150.0
-                    raise GCodeError("Must home axis first")
-
-                printer.gcode.on_script = fail
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                printer.vsd.file_position += 30
-                with self.assertLogs(level="ERROR") as logs:
-                    run_fallback(printer)
-                self.assertIn("Must home axis first", logs.output[0])
-                self.assertEqual(printer.vsd.cancelled, [this_file] * stopped)
-                self.assertEqual(heater.target, target)
-                request_cancel(printer)  # a later cancel still works
-                self.assertEqual(
-                    printer.webhooks.original_calls, ["web_request"]
-                )
-
-    def test_second_click_before_the_fallback_cancels_once(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        printer.vsd.file_position += 30  # section over, fallback not run
-        request_cancel(printer)
-        run_fallback(printer)
-        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-        self.assertEqual(printer.webhooks.original_calls, [])
-
-    def test_fallback_turns_heaters_off_before_cancel_print(self):
-        for turn_off, expected in ((True, 0.0), (False, 250.0)):
-            with self.subTest(turn_off_heaters=turn_off):
-                printer, guard = make_guard(turn_off_heaters=turn_off)
-                heater = printer.heaters.heaters["extruder"] = FakeSensor(
-                    lambda t: 25.0
-                )
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                printer.vsd.file_position += 30
-
-                def rest_of_line(heater=heater):
-                    heater.target = 250.0  # M104 S250 in the running line
-
-                printer.gcode.mutex.rest_of_line = rest_of_line
-                seen = []
-                printer.gcode.on_script = (
-                    lambda script, heater=heater, seen=seen: seen.append(
-                        heater.target
-                    )
-                )
-                run_fallback(printer)
-                self.assertEqual(seen, [expected])
-
-    def test_section_opened_while_the_fallback_waits_cancels_once(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        printer.vsd.file_position += 30
-
-        def rest_of_line():
-            with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-
-        printer.gcode.mutex.rest_of_line = rest_of_line
-        run_fallback(printer)
-        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-
-    def test_pending_cancel_does_not_reach_the_next_print(self):
-        for when in ("before the fallback", "while the fallback waits"):
-            with self.subTest(when):
-                printer, guard = make_guard()
-                heater = printer.heaters.heaters["extruder"] = FakeSensor(
-                    lambda t: 25.0
-                )
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                heater.target = 250.0  # left over from the old print
-                printer.vsd.file_position += 30
-                if when == "before the fallback":
-                    reset_file(printer, next_file=object())
-                    self.assertEqual(printer.reactor.timers, [])
-                    printer.gcode.run("FAST_CANCEL_BEGIN")
-                else:
-                    printer.gcode.mutex.rest_of_line = functools.partial(
-                        reset_file, printer, object()
-                    )
-                run_fallback(printer)
-                self.assertEqual(printer.gcode.scripts, [])
-                self.assertEqual(heater.target, 0.0)
-
-    def test_next_print_leaves_other_heater_targets_alone(self):
-        for cancel, turn_off in ((False, True), (True, False)):
-            with self.subTest(cancel=cancel, turn_off_heaters=turn_off):
-                printer, guard = make_guard(turn_off_heaters=turn_off)
-                bed = printer.heaters.heaters["bed"] = FakeSensor(
-                    lambda t: 60.0, target=60.0
-                )
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                if cancel:
-                    request_cancel(printer)
-                printer.send_event("virtual_sdcard:reset_file")
-                self.assertEqual(bed.target, 60.0)
-
-    def test_repeated_cancel_clicks_are_handled_once(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        request_cancel(printer)
-        self.assertEqual(len(printer.heaters.turned_off_at), 1)
-        self.assertEqual(len(printer.reactor.timers), 1)
-
-
-class CheckpointTest(unittest.TestCase):
-    def test_check_runs_cancel_gcode_then_aborts_the_macro(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-            printer.gcode.run("FAST_CANCEL_CHECK")
-        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-        self.assertEqual(printer.reactor.timers, [])
-        self.assertFalse(guard.cancel_requested)
-
-    def test_click_while_cancel_gcode_runs_is_ignored(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-
-        def macro(script):
-            self.assertTrue(guard.get_status(0.0)["cancel_requested"])
-            request_cancel(printer)
-
-        printer.gcode.on_script = macro
-        with self.assertRaises(GCodeError):
-            printer.gcode.run("FAST_CANCEL_CHECK")
-        self.assertEqual(printer.webhooks.original_calls, [])
-        request_cancel(printer)  # a later cancel works again
-        self.assertEqual(printer.webhooks.original_calls, ["web_request"])
-
-    def test_click_on_a_print_that_the_cancel_macro_started_is_kept(self):
-        for fails in (False, True):
-            with self.subTest(fails=fails):
-                printer, guard = make_guard()
-
-                def macro(script, printer=printer, fails=fails):
-                    printer.vsd.do_cancel()
-                    request_cancel(printer)  # no file: repeated clicks
-                    reset_file(printer)
-                    request_cancel(printer)
-                    reset_file(printer, next_file=object())
-                    request_cancel(printer, "for the new print")
-                    if fails:
-                        raise GCodeError("Must home axis first")
-
-                printer.gcode.on_script = macro
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                printer.vsd.file_position += 30
-                with self.assertLogs(level="INFO"):
-                    run_fallback(printer)
-                # Klipper's handler runs CANCEL_PRINT again after this macro.
-                # Checked here because the fallback logs errors in the macro.
-                self.assertEqual(
-                    printer.webhooks.original_calls, ["for the new print"]
-                )
-
-    def test_guarded_command_in_the_cancel_macro_does_not_cancel_again(self):
-        # A passed-on cancel can run between a failed line and its error
-        # G-code, when Klipper still reports a running print file line
-        for passed_on in (False, True):
-            with self.subTest(passed_on=passed_on):
-                printer, guard = make_guard()
-                finished = []
-
-                def macro(script, printer=printer, finished=finished):
-                    printer.gcode.run("FAST_CANCEL_CHECK")
-                    finished.append(script)
-
-                printer.gcode.on_script = macro
-                for cancels in (1, 2):  # the second print works too
-                    printer.gcode.run("FAST_CANCEL_BEGIN")
-                    request_cancel(printer)
-                    if passed_on:
-                        printer.vsd.file_position += 30
-                        run_fallback(printer)
-                    else:
-                        with self.assertRaisesRegex(GCodeError, "cancelled"):
-                            printer.gcode.run("FAST_CANCEL_CHECK")
-                    self.assertEqual(finished, ["CANCEL_PRINT"] * cancels)
-
-    def test_failing_cancel_gcode_still_aborts_the_macro(self):
-        printer, guard = make_guard()
-        heater = printer.heaters.heaters["extruder"] = FakeSensor(
-            lambda t: 25.0
+    def test_paused_print_goes_on(self):
+        printer = run_print(
+            ["HOME", "b"], typed=[(1, "PAUSE"), (30, "RESUME")]
         )
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
+        self.assertEqual(printer.end(), ([*HOMED, "b"], "complete", 0))
+        self.assertEqual(printer.reactor.now, 30)
 
-        def fail(script):
-            heater.target = 150.0
-            raise GCodeError("Must home axis first")
 
-        printer.gcode.on_script = fail
-        with self.assertRaisesRegex(GCodeError, "Must home axis first"):
-            printer.gcode.run("FAST_CANCEL_CHECK")
-        self.assertFalse(guard.cancel_requested)
-        self.assertEqual(heater.target, 0.0)
+class StopTest(PrintTest):
+    """What stops after a click, and what finishes first."""
 
-    def test_check_from_the_console_leaves_the_cancel_to_the_fallback(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        printer.vsd.cmd_from_sd = False  # the print file line has ended
-        printer.gcode.run("FAST_CANCEL_CHECK")
-        self.assertEqual(printer.gcode.scripts, [])
-        run_fallback(printer)
-        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
+    def test_macros_stop_before_their_next_command(self):
+        START, INNER = HOT + "\nINNER\nc", "a\nHOME\nb"
+        printer = self.assert_cancelled(
+            ["a", *HOMED], "START", "d", START=START, INNER=INNER
+        )
+        # When the line ends, not at the click: a script may wait for heat
+        self.assertEqual(printer.heaters.turned_off_at[0], 10)
 
-    def test_check_without_a_request_continues(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        printer.gcode.run("FAST_CANCEL_CHECK")
-        self.assertEqual(printer.gcode.scripts, [])
+    def test_macro_that_replaces_a_command_stops(self):
+        for name in ("HOME", "PAUSE", "T", "TOOL1"):  # not tool changes
+            self.assert_cancelled([], name, **{name: "G4 P3000\nb"})
 
-    def test_end_consumes_a_request_made_during_the_last_step(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-            printer.gcode.run("FAST_CANCEL_END")
-        self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-
-    def test_begin_consumes_a_cancel_still_pending(self):
-        # A nested BEGIN runs in the same line. A second guarded macro can
-        # start before the fallback has passed on the first one's cancel.
-        for name, moved in (("nested", 0), ("next line", 30)):
-            with self.subTest(name):
-                printer, guard = make_guard()
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                printer.vsd.file_position += moved
-                with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-                    printer.gcode.run("FAST_CANCEL_BEGIN")
-                self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
-
-    def test_heater_set_after_the_cancel_is_turned_off_again(self):
-        # Klipper's own CANCEL_PRINT does not turn heaters off
-        for turn_off, expected in ((True, 0.0), (False, 250.0)):
-            with self.subTest(turn_off_heaters=turn_off):
-                printer, guard = make_guard(turn_off_heaters=turn_off)
-                heater = printer.heaters.heaters["extruder"] = FakeSensor(
-                    lambda t: 25.0
+    def test_waits_stop_at_their_next_check(self):
+        for wait in ("M109 S60", "M190 S60", "TEMPERATURE_WAIT", "G4 P60000"):
+            for line in (wait, "START"):
+                printer = self.assert_cancelled(
+                    [], line, clicks=[10.5], START=wait + "\nb"
                 )
-                printer.gcode.run("FAST_CANCEL_BEGIN")
-                request_cancel(printer)
-                heater.target = 250.0  # M104 S250 after a long step
-                seen = []  # by the user's cancel macro
+                self.assertEqual(printer.heaters.turned_off_at[:2], [10.5, 11])
 
-                def cancel_macro(script, heater=heater, seen=seen):
-                    seen.append(heater.target)
-                    heater.target = 45.0  # kept: the user's own choice
+    def test_waits_without_a_click_take_as_long_as_before(self):
+        for wait, end in (("M190 S60", 60), ("G4 P2500", 2.5)):
+            printer = self.print(wait, clicks=())
+            self.assertEqual(
+                (printer.vsd.state, printer.reactor.now), ("complete", end)
+            )
+        self.assertEqual(printer.dwells, [1, 1, 0.5])
 
-                printer.gcode.on_script = cancel_macro
-                with self.assertRaises(GCodeError):
-                    printer.gcode.run("FAST_CANCEL_CHECK")
-                self.assertEqual(seen, [expected])
-                self.assertEqual(heater.target, 45.0)
+    def test_negative_dwell_is_refused(self):
+        printer = self.print("G4 P-1", clicks=())
+        self.assertIn("minimum", str(printer.gcode.responses))
 
-    def test_end_closes_the_section(self):
-        printer, guard = make_guard()
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        printer.gcode.run("FAST_CANCEL_END")
-        request_cancel(printer)
-        self.assertEqual(printer.webhooks.original_calls, ["web_request"])
+    def test_built_in_commands_finish_with_their_scripts(self):
+        printer = self.assert_cancelled(
+            ["a", "homed"], "G4 P1000", "HOME", "b", PROBE_DOWN="M109 S60\na"
+        )
+        self.assertEqual(printer.heaters.turned_off_at[0], 71)
 
-    def test_custom_cancel_gcode_is_used(self):
-        printer, guard = make_guard(cancel_gcode="MY_CANCEL REASON=guard")
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        with self.assertRaises(GCodeError):
-            printer.gcode.run("FAST_CANCEL_CHECK")
-        self.assertEqual(printer.gcode.scripts, ["MY_CANCEL REASON=guard"])
+    def test_listed_macros_and_tool_changes_finish(self):
+        for name in ("DOCK", "T0", "T12"):
+            macros = {"DOCK": "", "START": name + "\nb", "INNER": "M190 S60"}
+            macros[name] = "G4 P5000\nINNER\na"
+            config = {"finish_macros": ("dock",)}
+            printer = self.assert_cancelled(
+                ["a"], "START", config=config, **macros
+            )
+            self.assertEqual(printer.heaters.turned_off_at[0], 65)
 
+    def test_macro_from_the_console_finishes(self):
+        typed = [(0.55, "TYPED")]
+        self.assert_cancelled(
+            [*HOMED, "a"], *SHORT_LINES, typed=typed, TYPED="HOME\na"
+        )
 
-class LatePauseTest(unittest.TestCase):
-    """A PAUSE that waited for the cancelled line runs right after it."""
-
-    def cancel_then_pause(
-        self, macro=FakeVirtualSD.do_cancel, passed_on=False, next_file=None
-    ):
-        printer, guard = make_guard()
-        printer.gcode.on_script = lambda script: macro(printer.vsd)
-        printer.gcode.run("FAST_CANCEL_BEGIN")
-        request_cancel(printer)
-        if passed_on:
-            printer.vsd.file_position += 30
-            run_fallback(printer)
-        else:
-            with self.assertRaises(GCodeError):
-                printer.gcode.run("FAST_CANCEL_CHECK")
-
-        def waiting_pause():
-            printer.pause_resume.calls.append("PAUSE")
-            if next_file is not None:
-                printer.vsd.current_file = next_file
-
-        printer.gcode.mutex.rest_of_line = waiting_pause
-        return printer, guard
-
-    def test_is_cleared_without_running_a_macro(self):
-        def fail(vsd):
-            raise GCodeError("Must home axis first")
-
-        for case in ({}, {"macro": fail}, {"passed_on": True}):
-            with self.subTest(**case):
-                printer, guard = self.cancel_then_pause(**case)
-                printer.reactor.run_callbacks()
-                self.assertEqual(
-                    printer.pause_resume.calls, ["PAUSE", "clear"]
+    def test_every_line_ends_the_same_way(self):
+        # Also the last line of the file, and one that has failed or paused
+        macros = {
+            "LISTED": "HOME",
+            "FAILS": "HOME\nFAIL",
+            "PAUSES": "M25\nHOME",
+        }
+        config = {"finish_macros": tuple(macros)}
+        for line in ("HOME", *macros):
+            for rest in ((), ("b",)):
+                self.assert_cancelled(
+                    HOMED, HOT, line, *rest, config=config, **macros
                 )
-                self.assertEqual(printer.gcode.scripts, ["CANCEL_PRINT"])
 
-    def test_pause_of_a_print_that_can_go_on_is_kept(self):
-        # Another file, or a CANCEL_PRINT macro that only pauses to ask first
-        for case in (
-            {"next_file": object()},
-            {"passed_on": True, "macro": lambda vsd: None},
+    def test_error_without_a_click_is_klippers_own(self):
+        printer = self.print("START", "c", clicks=(), START="a\nFAIL\nb")
+        self.assertEqual(printer.end(), (["a", "ON_ERROR"], "error", 0))
+        self.assertEqual(printer.heaters.turned_off_at, [])
+
+
+class CancelTest(PrintTest):
+    """How a click ends the print, whatever else is going on."""
+
+    def test_repeated_clicks_cancel_once(self):
+        # The last two come while CANCEL_PRINT runs, before and after it has
+        # closed the file
+        macro = "M109 S60\nCANCEL_PRINT_BASE\nM109 S60\nLOOK"
+        printer = self.assert_cancelled(
+            HOMED, "HOME", clicks=[1, 2, 15, 75], CANCEL_PRINT=macro
+        )
+        self.assertEqual(printer.answers, ["ok"] * 4)
+        self.assertEqual(len(printer.gcode.responses), 1)
+
+    def test_click_without_a_running_print_is_klippers_own(self):
+        for line, seen, state in (
+            (HOT, "nozzle=60", "complete"),
+            (HOT + "\nPAUSE", "nozzle=60 paused", "cancelled"),
         ):
-            with self.subTest(**case):
-                printer, guard = self.cancel_then_pause(**case)
-                printer.reactor.run_callbacks()
-                self.assertEqual(printer.pause_resume.calls, ["PAUSE"])
+            printer = self.print(line, clicks=[5])
+            self.assertEqual(printer.end(), ([seen], state, 60))
+            self.assertEqual(printer.heaters.turned_off_at, [])
 
-    def test_failure_to_clear_does_not_shut_klipper_down(self):
-        printer, guard = self.cancel_then_pause()
-        guard.clear_pause = None  # calling it raises
+    def test_queued_commands_cannot_undo_the_safe_state(self):
+        # They run after the line, which already ends safely, with the lock
+        kw = {
+            "typed": [(1, "LOOK\nM104 S99\nG91")],
+            "START": HOT + "\nHOME\nb",
+        }
+        self.assert_cancelled(
+            [*HOMED, SAFE], "START", G90="G4 P100\nG90_BASE", **kw
+        )
+        printer = self.print("START", config={"turn_off_heaters": False}, **kw)
+        seen = ["nozzle=60 absolute requested", "nozzle=99 absolute requested"]
+        self.assertEqual(printer.gcode.ran, HOMED + seen)
+
+    def test_target_set_by_the_cancel_macro_is_kept(self):
+        macro = "LOOK\nCANCEL_PRINT_BASE\nM104 S45"
+        printer = self.assert_cancelled(HOMED, "HOME", CANCEL_PRINT=macro)
+        self.assertEqual(printer.heaters.nozzle, 45)
+
+    def test_replaced_g90_cannot_undo_the_safe_state(self):
+        # The typed command makes the click come between two lines of the file
+        typed = [(0.55, "G4 P1000")]
+        for command, *expected in (
+            ("M104 S150", [SAFE], "cancelled", 0),
+            ("SDCARD_RESET_FILE", [], "standby", 60),
+            ("SDCARD_PRINT_FILE", ["NEW"], "complete", 60),
+        ):
+            g90 = "G90_BASE\n" + command
+            printer = self.print(
+                *SHORT_LINES, clicks=[1], typed=typed, G90=g90
+            )
+            self.assertEqual(printer.end(), tuple(expected))
+
+    def test_failing_g90_does_not_stop_the_cancel(self):
         with self.assertLogs(level="ERROR") as logs:
-            printer.reactor.run_callbacks()
+            self.assert_cancelled(HOMED, "HOME", G90="FAIL")
+        self.assertIn("G90 failed", logs.output[0])
+
+    def test_print_ends_even_if_the_cancel_macro_does_not_end_it(self):
+        self.assert_cancelled(HOMED, "HOME", "b", CANCEL_PRINT="LOOK")
+
+    def test_failing_cancel_macro_still_ends_the_print(self):
+        # For example CANCEL_PRINT parks the toolhead before homing
+        for macro, turn_off, *expected in (
+            ("", True, HOMED, "cancelled", 0),
+            ("", False, HOMED, "cancelled", 99),
+            ("CANCEL_PRINT_BASE\n", True, HOMED, "cancelled", 0),
+            # The new print keeps its target
+            ("SDCARD_PRINT_FILE\n", True, [*HOMED, "NEW"], "complete", 99),
+        ):
+            config = {"turn_off_heaters": turn_off}
+            cancel = macro + "M104 S99\nFAIL"
+            printer = self.print(
+                "HOME", "b", config=config, CANCEL_PRINT=cancel
+            )
+            self.assertEqual(printer.end(), tuple(expected))
+            self.assertEqual(printer.answers, ["step failed"])
+            self.assertFalse(printer.guard.pending)
+
+    def test_file_that_replaces_the_print_is_not_touched(self):
+        typed = [(1, "SDCARD_RESET_FILE\n" + HOT + "\nSDCARD_PRINT_FILE")]
+        printer = self.print("HOME", typed=typed, next="LOOK")
+        self.assertEqual(
+            printer.end(), ([*HOMED, "nozzle=60"], "complete", 60)
+        )
+        self.assertFalse(printer.pause_resume.sd_paused)
+
+    def test_click_on_the_next_print_is_kept(self):
+        # The first click still waits, or its CANCEL_PRINT is running. That
+        # macro starts a print each time: nobody cancels the third one
+        start = "SDCARD_PRINT_FILE\nG4 P5000"
+        base = "LOOK\nCANCEL_PRINT_BASE"
+        for typed, macro, ran in (
+            ([(1, start)], base, [*HOMED, SAFE]),
+            ([], base + "\n" + start, [*HOMED, SAFE, SAFE, *HOMED, "b"]),
+        ):
+            printer = self.print(
+                "HOME",
+                clicks=[2, 12],
+                typed=typed,
+                next="HOME b",
+                CANCEL_PRINT=macro,
+            )
+            self.assertEqual(printer.gcode.ran, ran)
+
+    def test_typed_cancel_decides_about_the_heaters(self):
+        # It closes the file, even after M25, so it runs once. If it fails, the
+        # click runs it again
+        for end, ran in (("CANCEL_PRINT_BASE", []), ("FAIL", [SAFE, *HOMED])):
+            printer = self.print(
+                *SHORT_LINES,
+                typed=[(0.55, "CANCEL_PRINT")],
+                CANCEL_PRINT="LOOK\nHOME\nM25\n" + end,
+            )
+            ran = ["nozzle=60", *HOMED, *ran]
+            self.assertEqual(printer.end()[:2], (ran, "cancelled"))
+
+    def test_print_cannot_go_on_after_a_click(self):
+        for typed in ("M24", "PAUSE\nRESUME", "M25\nM24"):
+            self.assert_cancelled(HOMED, "HOME", "b", typed=[(1, typed)])
+
+    def test_cancel_macro_sees_that_the_print_is_paused(self):
+        printer = self.print("HOME", "b", typed=[(1, "PAUSE")])
+        self.assertEqual(
+            printer.gcode.ran, [*HOMED, "nozzle=0 absolute paused requested"]
+        )
+
+    def test_print_that_cancels_itself_is_not_cancelled_again(self):
+        # Click while CANCEL_PRINT runs, or after it has closed the file
+        for when, ran in ((1, HOMED), (12, HOMED * 2)):
+            printer = self.print(
+                "START",
+                clicks=[when],
+                START="CANCEL_PRINT\nHOME\nb",
+                CANCEL_PRINT="HOME\nCANCEL_PRINT_BASE",
+            )
+            self.assertEqual(printer.end(), (ran, "cancelled", 0))
+
+    def test_shutdown_keeps_klippers_own_error(self):
+        # While the line runs, or while its reader waits for the cancel
+        for typed, ran in (
+            ([(3, "M112")], [*HOMED, "ON_ERROR"]),
+            ([(1, "G4 P9000"), (12, "M112")], HOMED),
+        ):
+            with self.assertLogs(level="ERROR"):
+                printer = self.print(
+                    "START", "b", typed=typed, START="HOME\nFAIL"
+                )
+            self.assertEqual(printer.gcode.ran, ran)
+            self.assertFalse(printer.vsd.working)
+            self.assertIsNotNone(printer.vsd.current_file)
+
+    def test_pause_that_comes_after_the_cancel_is_cleared(self):
+        # But not a pause of the next print
+        for typed, paused in (
+            ("PAUSE", False),
+            ("SDCARD_PRINT_FILE\nPAUSE", True),
+        ):
+            printer = self.print("HOME", typed=[(3, typed)])
+            self.assertEqual(printer.pause_resume.is_paused, paused)
+
+    def test_failure_to_clear_the_pause_does_not_shut_klipper_down(self):
+        clear = mock.patch.object(
+            FakePauseResume, "cmd_CLEAR_PAUSE", side_effect=ValueError
+        )
+        with clear, self.assertLogs(level="ERROR") as logs:
+            self.print("HOME", CANCEL_PRINT="LOOK")
         self.assertIn("clearing the pause failed", logs.output[0])
 
 
-class WaitTemperatureTest(unittest.TestCase):
-    def setUp(self):
-        self.printer, self.guard = make_guard()
-        # Bed warms 10 C per second from 20 C: reaches 60 C at t=4
-        self.printer.heaters.heaters["heater_bed"] = FakeSensor(
-            lambda t: 20.0 + 10.0 * t, target=60.0
+class KalicoStopTest(StopTest):
+    kalico = True
+
+    def test_python_macro_stops_at_its_next_command(self):
+        self.assert_cancelled(["a", *HOMED], "START", START="a\n\nHOME\n\nb")
+
+    def test_reloaded_macro_stops(self):
+        self.assert_cancelled(HOMED, "RELOAD", "START", START="a")
+
+
+class KalicoCancelTest(CancelTest):
+    kalico = True
+
+    def test_command_that_releases_the_lock_finishes(self):
+        # The console can use the printer meanwhile
+        typed = [(3, "a"), (4, "M25")]
+        self.assert_cancelled(["a", *HOMED], "BED_TILT", typed=typed)
+        # A console macro that has started before the line finishes too
+        self.assert_cancelled(
+            ["a", *HOMED],
+            "G4 P1000",
+            "BED_TILT",
+            typed=[(0.5, "TYPED")],
+            TYPED="MANUAL_PROBE\nM190 S60\nINNER",
+            INNER="a",
         )
-        self.printer.gcode.run("FAST_CANCEL_BEGIN")
 
-    def test_returns_once_temperature_is_in_range(self):
-        self.printer.gcode.run(
-            "FAST_CANCEL_WAIT_TEMPERATURE",
-            SENSOR="heater_bed",
-            MINIMUM=60,
-            MAXIMUM=61,
+    def test_typed_cancel_that_releases_the_lock_runs_once(self):
+        macro = "LOOK\nMANUAL_PROBE\nCANCEL_PRINT_BASE"
+        printer = self.print(
+            *SHORT_LINES, typed=[(0.55, "CANCEL_PRINT")], CANCEL_PRINT=macro
         )
-        self.assertEqual(self.printer.reactor.now, 4.0)
-
-    def test_cancel_during_the_wait_stops_within_one_poll(self):
-        self.printer.reactor.at(2.5, lambda: request_cancel(self.printer))
-        with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-            self.printer.gcode.run(
-                "FAST_CANCEL_WAIT_TEMPERATURE", SENSOR="heater_bed", MINIMUM=60
-            )
-        self.assertEqual(self.printer.heaters.turned_off_at[0], 2.5)
-        self.assertEqual(self.printer.reactor.now, 3.0)
-        self.assertEqual(self.printer.gcode.scripts, ["CANCEL_PRINT"])
-
-    def test_waits_on_a_temperature_sensor_object(self):
-        # Chamber 25 C rising 1 C/s; MINIMUM=30 is first met at t=5
-        self.printer.objects["temperature_sensor chamber"] = FakeSensor(
-            lambda t: 25.0 + t
-        )
-        self.printer.gcode.run(
-            "FAST_CANCEL_WAIT_TEMPERATURE",
-            SENSOR="temperature_sensor chamber",
-            MINIMUM=30,
-        )
-        self.assertEqual(self.printer.reactor.now, 5.0)
-
-    def test_maximum_only_waits_for_cooling(self):
-        # 100 C falling 10 C/s: first at or below 75 C at t=3 (70 C)
-        self.printer.heaters.heaters["extruder"] = FakeSensor(
-            lambda t: 100.0 - 10.0 * t
-        )
-        self.printer.gcode.run(
-            "FAST_CANCEL_WAIT_TEMPERATURE", SENSOR="extruder", MAXIMUM=75
-        )
-        self.assertEqual(self.printer.reactor.now, 3.0)
-
-    def test_requires_minimum_or_maximum(self):
-        with self.assertRaisesRegex(GCodeError, "missing MINIMUM or MAXIMUM"):
-            self.printer.gcode.run(
-                "FAST_CANCEL_WAIT_TEMPERATURE", SENSOR="heater_bed"
-            )
-
-    def test_unknown_sensor_is_a_gcode_error(self):
-        with self.assertRaisesRegex(GCodeError, "Unknown sensor 'nope'"):
-            self.printer.gcode.run(
-                "FAST_CANCEL_WAIT_TEMPERATURE", SENSOR="nope", MINIMUM=1
-            )
-
-    def test_shutdown_ends_the_wait(self):
-        def shut_down():
-            self.printer.shutdown = True
-
-        self.printer.reactor.at(1.5, shut_down)
-        self.printer.gcode.run(
-            "FAST_CANCEL_WAIT_TEMPERATURE", SENSOR="heater_bed", MINIMUM=60
-        )
-        self.assertEqual(self.printer.reactor.now, 2.0)
-
-    def test_outside_a_section_a_cancel_does_not_interrupt(self):
-        # Used outside a section it is a plain wait; Klipper's own cancel
-        # is queued as before.
-        self.printer.gcode.run("FAST_CANCEL_END")
-        self.printer.reactor.at(1.0, lambda: request_cancel(self.printer))
-        self.printer.gcode.run(
-            "FAST_CANCEL_WAIT_TEMPERATURE", SENSOR="heater_bed", MINIMUM=60
-        )
-        self.assertEqual(self.printer.reactor.now, 4.0)
-        self.assertEqual(self.printer.webhooks.original_calls, ["web_request"])
-
-
-class WaitHeaterTest(unittest.TestCase):
-    def setUp(self):
-        self.printer, self.guard = make_guard()
-        self.printer.gcode.run("FAST_CANCEL_BEGIN")
-
-    def test_waits_until_the_heater_settles(self):
-        self.printer.heaters.heaters["extruder"] = FakeHeater(
-            lambda t: 250.0, target=250.0, settled_at=6.0
-        )
-        self.printer.gcode.run("FAST_CANCEL_WAIT_HEATER", HEATER="extruder")
-        self.assertEqual(self.printer.reactor.now, 6.0)
-
-    def test_target_zero_returns_at_once(self):
-        # check_busy would stay true for ever; M109 S0 does not wait either
-        self.printer.heaters.heaters["extruder"] = FakeHeater(
-            lambda t: 25.0, target=0.0, settled_at=1e9
-        )
-        self.printer.gcode.run("FAST_CANCEL_WAIT_HEATER", HEATER="extruder")
-        self.assertEqual(self.printer.reactor.now, 0.0)
-
-    def test_cancel_during_the_wait(self):
-        self.printer.heaters.heaters["extruder"] = FakeHeater(
-            lambda t: 100.0, target=250.0, settled_at=60.0
-        )
-        self.printer.reactor.at(10.2, lambda: request_cancel(self.printer))
-        with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-            self.printer.gcode.run(
-                "FAST_CANCEL_WAIT_HEATER", HEATER="extruder"
-            )
-        self.assertEqual(self.printer.reactor.now, 11.0)
-
-    def test_cancel_before_the_wait_is_not_skipped(self):
-        # The cancel set the target to 0, which on its own ends the wait
-        self.printer.heaters.heaters["extruder"] = FakeHeater(
-            lambda t: 100.0, target=250.0, settled_at=60.0
-        )
-        request_cancel(self.printer)
-        with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-            self.printer.gcode.run(
-                "FAST_CANCEL_WAIT_HEATER", HEATER="extruder"
-            )
-
-    def test_batch_mode_does_not_wait(self):
-        # Like Klipper's waits, which have no temperatures in batch mode
-        self.printer.start_args["debugoutput"] = "out.serial"
-        self.printer.heaters.heaters["extruder"] = FakeHeater(
-            lambda t: 25.0, target=250.0, settled_at=60.0
-        )
-        self.printer.gcode.run("FAST_CANCEL_WAIT_HEATER", HEATER="extruder")
-        self.assertEqual(self.printer.reactor.now, 0.0)
-
-    def test_unknown_heater_is_a_gcode_error(self):
-        with self.assertRaisesRegex(GCodeError, "Unknown heater 'nope'"):
-            self.printer.gcode.run("FAST_CANCEL_WAIT_HEATER", HEATER="nope")
-
-
-class DwellTest(unittest.TestCase):
-    def setUp(self):
-        self.printer, self.guard = make_guard()
-        self.printer.gcode.run("FAST_CANCEL_BEGIN")
-
-    def test_dwells_exactly_the_requested_time_after_moves_finish(self):
-        self.printer.gcode.run("FAST_CANCEL_DWELL", SECONDS=2.5)
-        self.assertEqual(self.printer.toolhead.waited_moves, 1)
-        self.assertEqual(self.printer.reactor.now, 2.5)
-
-    def test_cancel_during_a_heat_soak(self):
-        self.printer.reactor.at(120.4, lambda: request_cancel(self.printer))
-        with self.assertRaisesRegex(GCodeError, "Print cancelled"):
-            self.printer.gcode.run("FAST_CANCEL_DWELL", SECONDS=600)
-        self.assertEqual(self.printer.reactor.now, 121.0)
-
-    def test_negative_seconds_is_refused(self):
-        with self.assertRaisesRegex(GCodeError, "minimum"):
-            self.printer.gcode.run("FAST_CANCEL_DWELL", SECONDS=-1)
+        self.assertEqual(printer.gcode.ran, ["nozzle=60"])
+        self.assertEqual(printer.answers, ["ok"])
 
 
 if __name__ == "__main__":
