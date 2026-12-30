@@ -263,27 +263,37 @@ class FakeKalicoTemplate:
 
 
 class FakeGCodeMacro:
-    def __init__(self, gcode, alias, text):
-        self.alias = alias
-        self.in_script = False
-        self.kalico = isinstance(gcode, FakeKalicoGCode)
-        template = FakeKalicoTemplate if self.kalico else FakeTemplate
-        self.template = template(gcode, text)
-        replaced = gcode.register_command(alias, None)
-        gcode.register_command(alias, self.cmd)
-        gcode.register_command(alias + "_BASE", replaced)
+    template_class = FakeTemplate
 
-    def cmd(self, gcmd):
+    def __init__(self, gcode, section, text):
+        self.section, self.name = "gcode_macro " + section, section.upper()
+        self.in_script = False
+        self.template = self.template_class(gcode, text)
+        replaced = gcode.register_command(self.name, None)
+        gcode.register_command(self.name, self.cmd)
+        gcode.register_command(self.name + "_BASE", replaced)
+
+    @contextlib.contextmanager
+    def running(self, gcmd):
         if self.in_script:
-            raise gcmd.error("Macro %s called recursively" % (self.alias,))
+            raise gcmd.error("Macro %s called recursively" % (self.name,))
         self.in_script = True
         try:
-            if self.kalico:
-                self.template.run_gcode(gcmd)
-            else:
-                self.template.run_gcode_from_command()
+            yield
         finally:
             self.in_script = False
+
+    def cmd(self, gcmd):
+        with self.running(gcmd):
+            self.template.run_gcode_from_command()
+
+
+class FakeKalicoMacro(FakeGCodeMacro):
+    template_class = FakeKalicoTemplate
+
+    def cmd(self, gcmd):
+        with self.running(gcmd):
+            self.template.run_gcode(gcmd)
 
 
 class FakeHeaters:
@@ -527,7 +537,8 @@ class FakePrinter:
         return default
 
     def lookup_objects(self, module):
-        return [("%s %s" % (module, m.alias), m) for m in self.macros]
+        loader = (module, SimpleNamespace())  # as for [gcode_macro] itself
+        return [loader, *((m.section, m) for m in self.macros)]
 
     def load_object(self, config, name):
         assert name == "heaters"
@@ -574,8 +585,9 @@ def run_print(
         printer.guard = fast_cancel.load_config(FakeConfig(printer, **config))
     printer.send_event("klippy:mcu_identify")
     macros.setdefault("CANCEL_PRINT", "LOOK\nCANCEL_PRINT_BASE")
-    for alias, text in macros.items():
-        printer.macros.append(FakeGCodeMacro(printer.gcode, alias, text))
+    macro = FakeKalicoMacro if kalico else FakeGCodeMacro
+    for section, text in macros.items():
+        printer.macros.append(macro(printer.gcode, section, text))
     printer.send_event("klippy:connect")
     printer.next = next.split()
     printer.vsd.print_file(file)
@@ -690,6 +702,35 @@ class StartupTest(unittest.TestCase):
                 ):
                     printer.send_event("klippy:connect")
 
+    def test_refuses_to_start_when_it_cannot_hook_a_macro(self):
+        # Otherwise a cancel would not stop that macro, and nothing says so.
+        # Kalico's templates also have Klipper's function, which nothing calls
+        for kind in (FakeGCodeMacro, FakeKalicoMacro):
+            for missing in ("cmd", "in_script", "template", "function"):
+                with self.subTest(kind=kind.__name__, missing=missing):
+                    printer = FakePrinter(kind is FakeKalicoMacro)
+                    macro = kind(printer.gcode, "START", "a")
+                    parts = {
+                        "section": macro.section,
+                        "cmd": macro.cmd,
+                        "in_script": False,
+                        "template": macro.template,
+                    }
+                    if missing in parts:
+                        del parts[missing]
+                    elif kind is FakeKalicoMacro:
+                        macro.template.function = FakeTemplate(
+                            printer.gcode, "a"
+                        )
+                    else:
+                        parts["template"] = object()
+                    printer.macros.append(SimpleNamespace(**parts))
+                    fast_cancel.load_config(FakeConfig(printer))
+                    with self.assertRaisesRegex(
+                        ConfigError, "does not support this"
+                    ):
+                        printer.send_event("klippy:connect")
+
     def test_refuses_to_start_without_virtual_sdcard(self):
         printer = FakePrinter()
         del printer.objects["virtual_sdcard"]
@@ -709,7 +750,7 @@ class StartupTest(unittest.TestCase):
             ("END", "delete this line"),
             ("CHECK", "delete this line"),
             ("WAIT_TEMPERATURE", 'SENSOR="heater_generic chamber"'),
-            ("WAIT_HEATER", "M109 S"),
+            ("WAIT_HEATER", "M109 instead of the M104"),
             ("DWELL", "G4 P"),
         ):
             printer = run_print(["FAST_CANCEL_" + command, "b"], {})
@@ -764,6 +805,19 @@ class StopTest(PrintTest):
         )
         # When the line ends, not at the click: a script may wait for heat
         self.assertEqual(printer.heaters.turned_off_at[0], 10)
+
+    def test_macro_and_its_wrappers_stop(self):
+        # Klipper calls [gcode_macro start] and [gcode_macro START] the same
+        macros = {"start": "a\nHOME\nb", "START": "START_BASE\nc"}
+        self.assert_cancelled(["a", *HOMED], "START", "d", **macros)
+        waits = {"start": "M190 S60\nb", "START": "START_BASE\nc"}
+        self.assert_cancelled([], "START", "d", **waits)
+        # finish_macros and the names of tool changes mean all of them
+        config = {"finish_macros": ("start",)}
+        ran = ["a", *HOMED, "b", "c"]
+        self.assert_cancelled(ran, "START", "d", config=config, **macros)
+        macros = {"t0": macros["start"], "T0": "T0_BASE\nc"}
+        self.assert_cancelled(ran, "T0", "d", **macros)
 
     def test_macro_that_replaces_a_command_stops(self):
         for name in ("HOME", "PAUSE", "T", "TOOL1"):  # not tool changes
@@ -1155,6 +1209,16 @@ class KalicoCancelTest(CancelTest):
             *SHORT_LINES, typed=[(0.55, "CANCEL_PRINT")], CANCEL_PRINT=macro
         )
         self.assertEqual(printer.gcode.ran, ["nozzle=60"])
+        self.assertEqual(printer.answers, ["ok"])
+        # Also if it is the inner one of two, typed with its new name
+        macros = {
+            "cancel_print": "a\nMANUAL_PROBE\nb",
+            "CANCEL_PRINT": "LOOK\nCANCEL_PRINT_BASE",
+        }
+        typed = [(0.55, "CANCEL_PRINT_BASE")]
+        ran = ["a", "b", SAFE, "a", "b"]
+        printer = self.print(*SHORT_LINES, typed=typed, **macros)
+        self.assertEqual(printer.end()[:2], (ran, "cancelled"))
         self.assertEqual(printer.answers, ["ok"])
 
 

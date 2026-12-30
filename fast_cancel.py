@@ -86,7 +86,7 @@ if TYPE_CHECKING:
         def cmd_CLEAR_PAUSE(self, gcmd: None) -> object: ...
 
     class Macro(Protocol):
-        alias: str
+        cmd: Any
         template: Any
         in_script: bool
 
@@ -145,8 +145,8 @@ REPLACED = {
     "CHECK": "nothing: delete this line",
     "WAIT_TEMPERATURE": "TEMPERATURE_WAIT, with the full config section name"
     ' in quotes: SENSOR="heater_generic chamber"',
-    "WAIT_HEATER": "M109 S<temperature>, M190 S<temperature> or"
-    " TEMPERATURE_WAIT",
+    "WAIT_HEATER": "M109 instead of the M104 before it, or M190 instead of"
+    " M140, with the same S and T. For other heaters: TEMPERATURE_WAIT",
     "DWELL": "G4 P<milliseconds>",
 }
 
@@ -234,6 +234,13 @@ class FastCancel:
                 "[fast_cancel] requires [%s]" % (missing,)
             )
         self.v_sd, self.pause_resume = v_sd, pr
+        # A macro and its wrapper can both be START_PRINT here, if one section
+        # has the name in lower case. So never look one up by its name
+        macros: "list[tuple[str, Macro]]" = [
+            (name.split()[1].upper(), m)
+            for name, m in self.printer.lookup_objects("gcode_macro")
+            if name != "gcode_macro"  # the object that loads the macros
+        ]
         ep = getattr(self.printer.lookup_object("webhooks"), "_endpoints", {})
         if "pause_resume/cancel" not in ep or not all(
             hasattr(obj, name)
@@ -252,15 +259,11 @@ class FastCancel:
                         "must_pause_work",
                     ),
                 ),
+                *((m, ("cmd", "in_script", "template")) for _, m in macros),
             )
             for name in names
         ):
-            raise self.printer.config_error(
-                "[fast_cancel] does not support this Klipper version"
-                " (gcode, heaters, virtual_sdcard, pause_resume or webhooks"
-                " internals changed). Update klipper-fast-cancel, or remove"
-                " [fast_cancel]."
-            )
+            raise self._unsupported()
         self.orig_cancel = ep["pause_resume/cancel"]
         ep["pause_resume/cancel"] = self._handle_cancel
         self.orig_process = self.gcode._process_commands
@@ -268,27 +271,36 @@ class FastCancel:
         v_sd.gcode = ReaderGCode(self.gcode, self._run_file_script)
         self.orig_get_temp = self.heaters._get_temp
         self.heaters._get_temp = self._get_temp
-        macros: "dict[str, Macro]" = {
-            m.alias: m
-            for _, m in self.printer.lookup_objects("gcode_macro")
-            if hasattr(m, "alias")
-        }
         for name in self.finish:
-            if name not in macros:
+            if name not in dict(macros):
                 raise self.printer.config_error(
                     "[fast_cancel]: there is no macro %s" % (name,)
                 )
-        self.cancel_macro = macros.get("CANCEL_PRINT")
-        for name, macro in macros.items():
+        self.cancel_macros = [m for n, m in macros if n == "CANCEL_PRINT"]
+        for name, macro in macros:
             tool_change = name[:1] == "T" and name[1:].isdigit()
             finishes = tool_change or name in (*self.finish, "CANCEL_PRINT")
-            self._hook_macro(macro.template, finishes)
+            self._hook_macro(macro, finishes)
+
+    def _unsupported(self) -> Exception:
+        return self.printer.config_error(
+            "[fast_cancel] does not support this Klipper version (gcode,"
+            " gcode_macro, heaters, virtual_sdcard, pause_resume or webhooks"
+            " internals changed). Update klipper-fast-cancel, or remove"
+            " [fast_cancel]."
+        )
 
     # Before a macro runs its script, note whether that script can stop
-    def _hook_macro(self, template: "Any", finishes: bool) -> None:
-        name = "run_gcode"  # Kalico
-        if not hasattr(template, name):
-            name = "run_gcode_from_command"
+    def _hook_macro(self, macro: "Macro", finishes: bool) -> None:
+        template = macro.template
+        body: object = getattr(template, "function", template)
+        # Kalico's templates have both functions, but its macros call the first
+        calls = getattr(getattr(macro.cmd, "__code__", None), "co_names", ())
+        for name in ("run_gcode", "run_gcode_from_command"):
+            if name in calls and callable(getattr(type(body), name, None)):
+                break
+        else:
+            raise self._unsupported()
 
         def run(*args: "Any", **kw: "Any") -> None:
             # Kalico can replace the function when it reloads a macro
@@ -456,8 +468,8 @@ class FastCancel:
         v_sd = self.v_sd
         # Wait for the line, like Klipper's own cancel
         with self.gcode.get_mutex():
-            if self.line is not None or getattr(
-                self.cancel_macro, "in_script", False
+            if self.line is not None or any(
+                m.in_script for m in self.cancel_macros
             ):
                 return False
             if this_file is None or v_sd.current_file is not this_file:
